@@ -1,0 +1,21 @@
+appId: dev.transformagent.app
+productName: TransformAgent
+directories:
+  output: dist
+files:
+  - out/**
+  - package.json
+  - "!**/*.map"
+extraResources:
+  - from: models
+    to: models
+    filter:
+      - "**/*.onnx"
+asarUnpack:
+  # Native inference and FFI need real filesystem paths.
+  - "**/node_modules/onnxruntime-node/**"
+  - "**/node_modules/koffi/**"
+win:
+  target:
+    - dir
+  icon: resources/icon.ico
