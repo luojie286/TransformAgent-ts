@@ -1,0 +1,97 @@
+import { existsSync, readFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { MissingModelError, Recognizer, mergeLines } from "../src/core/ocr.js";
+import { extractModelCharacters } from "../src/core/onnx-metadata.js";
+
+const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const modelsDirectory = join(projectRoot, "models");
+const fixtures = join(projectRoot, "tests", "fixtures");
+const modelsPresent =
+  existsSync(join(modelsDirectory, "ch_PP-OCRv5_det_mobile.onnx")) &&
+  existsSync(join(modelsDirectory, "ch_PP-OCRv5_rec_mobile.onnx"));
+
+describe("mergeLines", () => {
+  it("joins same-line boxes with spaces and lines with newlines", () => {
+    expect(
+      mergeLines([
+        { text: "This pull request", box: { x: 10, y: 0, width: 100, height: 20 } },
+        { text: "fixes", box: { x: 120, y: 2, width: 40, height: 18 } },
+        { text: "Run GitHub Actions", box: { x: 10, y: 40, width: 120, height: 20 } },
+      ]),
+    ).toBe("This pull request fixes\nRun GitHub Actions");
+  });
+
+  it("starts a new line when the reading order goes backwards", () => {
+    expect(
+      mergeLines([
+        { text: "right", box: { x: 200, y: 0, width: 40, height: 16 } },
+        { text: "left", box: { x: 10, y: 1, width: 40, height: 16 } },
+      ]),
+    ).toBe("right\nleft");
+  });
+
+  it("treats vertically separate boxes as different lines", () => {
+    expect(
+      mergeLines([
+        { text: "first", box: { x: 0, y: 0, width: 50, height: 10 } },
+        { text: "second", box: { x: 0, y: 30, width: 60, height: 10 } },
+      ]),
+    ).toBe("first\nsecond");
+  });
+});
+
+describe("model prerequisites", () => {
+  it("reports missing models like the reference", async () => {
+    const recognizer = new Recognizer(join(fixtures, "no-models-here"));
+    await expect(recognizer.recognize(new Uint8Array())).rejects.toThrow(MissingModelError);
+    await expect(recognizer.recognize(new Uint8Array())).rejects.toThrow(/模型准备命令/);
+  });
+});
+
+describe.skipIf(!modelsPresent)("real OCR on the fixture images", () => {
+  let recognizer: Recognizer;
+
+  beforeAll(async () => {
+    recognizer = new Recognizer(modelsDirectory);
+    await recognizer.warm();
+  }, 120_000);
+
+  afterAll(async () => {
+    await recognizer.destroy();
+  });
+
+  it("extracts the embedded character dictionary", () => {
+    const characters = extractModelCharacters(
+      new Uint8Array(readFileSync(join(modelsDirectory, "ch_PP-OCRv5_rec_mobile.onnx"))),
+    );
+    // The same list the Python reference reads via ONNX Runtime metadata.
+    expect(characters).toHaveLength(18383);
+    expect(characters?.[0]).toBe("\u3000");
+    expect(characters).toContain("一");
+    expect(characters?.[characters.length - 1]).toBe("🕧");
+  });
+
+  it("reads the English fixture exactly like the reference", async () => {
+    const text = await recognizer.recognize(await readFile(join(fixtures, "english_dark.png")));
+    expect(text.split("\n")).toEqual([
+      "This pull request fixes a race condition in React.",
+      "Run GitHub Actions to verify the fix.",
+    ]);
+  });
+
+  it("reads the Japanese fixture", async () => {
+    const text = await recognizer.recognize(await readFile(join(fixtures, "japanese_light.png")));
+    expect(text.replaceAll(" ", "").split("\n")).toEqual([
+      "このpullrequestはReactのraceconditionを修正します。",
+      "テストを再実行してください。",
+    ]);
+  });
+
+  it("does not invent text on blank images", async () => {
+    const text = await recognizer.recognize(await readFile(join(fixtures, "blank_white.png")));
+    expect(text).toBe("");
+  });
+});
