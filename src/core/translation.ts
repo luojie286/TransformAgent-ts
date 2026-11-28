@@ -203,7 +203,7 @@ function bytesEqualAscii(bytes: Uint8Array, text: string): boolean {
 const UTF8_STRICT = new TextDecoder("utf-8", { fatal: true });
 
 export class SseReader {
-  private buffer = new Uint8Array(0);
+  private buffer: Uint8Array = new Uint8Array(0);
   private eventLines: Uint8Array[] = [];
   complete = false;
   private hasText = false;
