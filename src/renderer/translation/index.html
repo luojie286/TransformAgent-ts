@@ -1,0 +1,27 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>TransformAgent 翻译</title>
+    <link rel="stylesheet" href="translation.css" />
+  </head>
+  <body>
+    <header>
+      <span id="status"></span>
+      <button id="settings" hidden>设置</button>
+      <button id="retry" hidden>重试</button>
+      <button id="close">关闭</button>
+    </header>
+    <main>
+      <section>
+        <h2>原文</h2>
+        <div class="pane" id="original"></div>
+      </section>
+      <section>
+        <h2>中文</h2>
+        <div class="pane" id="translated"></div>
+      </section>
+    </main>
+    <script type="module" src="translation.js"></script>
+  </body>
+</html>

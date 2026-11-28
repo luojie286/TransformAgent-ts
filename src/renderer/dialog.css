@@ -1,0 +1,64 @@
+* {
+  margin: 0;
+  box-sizing: border-box;
+}
+
+body {
+  font-family: "Segoe UI", "Microsoft YaHei", sans-serif;
+  font-size: 13px;
+  color: #333;
+  padding: 12px;
+}
+
+form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+label span {
+  width: 72px;
+  text-align: right;
+  flex: none;
+}
+
+input {
+  flex: 1;
+  padding: 4px 6px;
+  border: 1px solid #bbb;
+  border-radius: 4px;
+  font: inherit;
+}
+
+.actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.hint {
+  color: #666;
+  font-size: 12px;
+}
+
+button {
+  padding: 4px 16px;
+  border: 1px solid #888;
+  border-radius: 4px;
+  background: #f5f5f5;
+  font: inherit;
+  cursor: pointer;
+}
+
+button[type="submit"] {
+  background: #8e2f41;
+  border-color: #6e2231;
+  color: #fff7f4;
+}

@@ -1,0 +1,29 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>TransformAgent 设置</title>
+    <link rel="stylesheet" href="../dialog.css" />
+  </head>
+  <body>
+    <form id="form">
+      <label>
+        <span>接口地址</span>
+        <input id="address" type="text" />
+      </label>
+      <label>
+        <span>模型</span>
+        <input id="model" type="text" />
+      </label>
+      <label>
+        <span>API Key</span>
+        <input id="key" type="password" placeholder="DeepSeek 默认读取 DEEPSEEK_API_KEY" />
+      </label>
+      <div class="actions">
+        <button type="submit">保存</button>
+        <button type="button" id="cancel">取消</button>
+      </div>
+    </form>
+    <script type="module" src="settings.js"></script>
+  </body>
+</html>
