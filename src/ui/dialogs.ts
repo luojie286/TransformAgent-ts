@@ -40,6 +40,7 @@ function dialogWindow(title: string, parent: BrowserWindow | null): BrowserWindo
 export async function openSettingsDialog(
   settings: Settings,
   parent: BrowserWindow | null,
+  onSaved?: () => void,
 ): Promise<void> {
   const window = dialogWindow("TransformAgent 设置", parent);
   window.webContents.ipc.handle("settings:save", async (_event, values) => {
@@ -54,6 +55,7 @@ export async function openSettingsDialog(
       });
       return { close: false };
     }
+    onSaved?.();
     return { close: true };
   });
   await window.loadFile(rendererPage("settings"));

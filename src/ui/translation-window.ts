@@ -24,6 +24,8 @@ export class TranslationWindow {
   private display: Display | null = null;
   private anchor: Rect = { x: 0, y: 0, width: 0, height: 0 };
   private selectionSize: Size = { width: 0, height: 0 };
+  private rendererReady = false;
+  private queued: Array<[channel: string, payload: unknown]> = [];
 
   constructor(handlers: TranslationWindowHandlers) {
     this.window = new BrowserWindow({
@@ -50,18 +52,37 @@ export class TranslationWindow {
       event.preventDefault();
       handlers.onDismiss();
     });
-    void this.window.loadFile(rendererPage("translation"));
+    void this.window.loadFile(rendererPage("translation")).then(() => {
+      this.rendererReady = true;
+      for (const [channel, payload] of this.queued) {
+        this.window.webContents.send(channel, payload);
+      }
+      this.queued = [];
+    });
+  }
+
+  /** Send immediately once the renderer loaded, else keep order in a queue. */
+  private send(channel: string, payload: unknown): void {
+    if (this.rendererReady) {
+      this.window.webContents.send(channel, payload);
+    } else {
+      this.queued.push([channel, payload]);
+    }
   }
 
   get visible(): boolean {
     return this.window.isVisible();
   }
 
+  get browserWindow(): BrowserWindow {
+    return this.window;
+  }
+
   open(display: Display, anchor: Rect, selectionSize: Size): void {
     this.display = display;
     this.anchor = anchor;
     this.selectionSize = selectionSize;
-    this.window.webContents.send("translation:open");
+    this.send("translation:open", undefined);
     this.setStatus("正在识别…");
     this.fitToScreen();
     // WA_ShowWithoutActivating: show without stealing focus.
@@ -70,15 +91,19 @@ export class TranslationWindow {
   }
 
   setOriginal(text: string): void {
-    this.window.webContents.send("translation:original", text);
+    this.send("translation:original", text);
+  }
+
+  clearTranslation(): void {
+    this.send("translation:clear", undefined);
   }
 
   appendTranslation(fragment: string): void {
-    this.window.webContents.send("translation:delta", fragment);
+    this.send("translation:delta", fragment);
   }
 
   setStatus(text: string, options: StatusOptions = {}): void {
-    this.window.webContents.send("translation:status", {
+    this.send("translation:status", {
       text,
       retry: options.retry ?? false,
       configure: options.configure ?? false,

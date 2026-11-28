@@ -2,7 +2,7 @@
 
 import { fileURLToPath } from "node:url";
 
-export const preloadPath = fileURLToPath(new URL("./preload.js", import.meta.url));
+export const preloadPath = fileURLToPath(new URL("./preload.cjs", import.meta.url));
 
 export const iconPath = fileURLToPath(new URL("../../resources/icon.png", import.meta.url));
 

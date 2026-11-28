@@ -26,6 +26,10 @@ window.bridge.on("translation:delta", (text: string) => {
   translated.textContent += text;
 });
 
+window.bridge.on("translation:clear", () => {
+  translated.textContent = "";
+});
+
 window.bridge.on("translation:status", (payload: StatusPayload) => {
   status.textContent = payload.text;
   retryButton.hidden = !payload.retry;

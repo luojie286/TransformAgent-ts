@@ -1,0 +1,305 @@
+/**
+ * Application entry point and selection-to-translation workflow.
+ *
+ * Ported from the Python reference (`transformagent/app.py`): the tray offers
+ * capture, hotkey settings and settings; a selection runs OCR on the worker
+ * thread and streams a translation into the floating window.
+ */
+
+import { performance } from "node:perf_hooks";
+import { join } from "node:path";
+import { app, Menu, Notification, Tray, nativeImage, type BrowserWindow, type Display } from "electron";
+import { OcrQueue } from "../ocr-worker/ocr-queue.js";
+import { Shortcut } from "../core/hotkey.js";
+import { DEFAULT_HOTKEY } from "../core/hotkey.js";
+import type { Rect, ScreenFrame } from "../core/geometry.js";
+import { Settings } from "../core/settings.js";
+import { TranslationClient, type TranslationConfig, type TranslationRequest } from "../core/translation.js";
+import { modelDirectory } from "../platform/app-paths.js";
+import { WindowsCredentialStore } from "../platform/credentials.js";
+import { WindowsEnvironment } from "../platform/environment.js";
+import { GlobalHotkey } from "../platform/global-hotkey.js";
+import { captureAtCursor, flushDesktop } from "../platform/screen.js";
+import { JsonSettingsStore } from "../platform/settings-store.js";
+import { openHotkeyDialog, openSettingsDialog } from "../ui/dialogs.js";
+import { SelectionOverlay } from "../ui/overlay.js";
+import { iconPath } from "../ui/paths.js";
+import { TranslationWindow } from "../ui/translation-window.js";
+
+const SENTENCE_END = /[。！？!?]|\.(?=\s)/;
+
+export interface WorkflowDeps {
+  settings?: Settings;
+  client?: TranslationClient;
+  ocrDirectory?: string;
+}
+
+export class Workflow {
+  private readonly settings: Settings;
+  private readonly client: TranslationClient;
+  private readonly window: TranslationWindow;
+  private readonly overlay = new SelectionOverlay();
+  private readonly hotkey: GlobalHotkey;
+  private readonly tray: Tray;
+  private readonly ocr: OcrQueue;
+  private captureLabel = "框选翻译";
+  private request: TranslationRequest | null = null;
+  private requestId = 0;
+  private source = "";
+  private ocrRunning = false;
+  private pending: { requestId: number; image: Uint8Array } | null = null;
+  private started = 0;
+  private firstSentence = false;
+  private received = "";
+
+  constructor(deps: WorkflowDeps = {}) {
+    this.settings =
+      deps.settings ??
+      new Settings({
+        store: new JsonSettingsStore(join(app.getPath("userData"), "settings.json")),
+        credentials: new WindowsCredentialStore(),
+        env: new WindowsEnvironment(),
+      });
+    this.client = deps.client ?? new TranslationClient();
+    this.window = new TranslationWindow({
+      onDismiss: () => this.dismiss(),
+      onRetry: () => this.translate(),
+      onConfigure: () => this.openSettings(),
+    });
+    this.ocr = new OcrQueue(deps.ocrDirectory ?? modelDirectory());
+    this.ocr.onResult = (result) =>
+      this.onOcrFinished(result.requestId, result.text, result.error);
+    this.hotkey = new GlobalHotkey(() => this.select());
+    let shortcut: Shortcut;
+    try {
+      shortcut = Shortcut.parse(this.settings.hotkey());
+    } catch {
+      shortcut = Shortcut.parse(DEFAULT_HOTKEY);
+    }
+    this.hotkey.register(shortcut);
+    this.tray = new Tray(nativeImage.createFromPath(iconPath));
+    this.tray.setContextMenu(this.buildMenu());
+    this.updateHotkeyLabel();
+    if (!this.hotkey.active) {
+      this.notify("无法启用全局快捷键。可在托盘里修改快捷键或直接开始框选。");
+    }
+  }
+
+  private buildMenu(): Menu {
+    return Menu.buildFromTemplate([
+      {
+        label: this.captureLabel,
+        click: () => this.select(),
+      },
+      {
+        label: "快捷键设置",
+        click: () => this.openHotkeySettings(),
+      },
+      {
+        label: "设置",
+        click: () => this.openSettings(),
+      },
+      { type: "separator" },
+      {
+        label: "退出",
+        click: () => app.quit(),
+      },
+    ]);
+  }
+
+  notify(message: string): void {
+    new Notification({ title: "TransformAgent", body: message }).show();
+  }
+
+  updateHotkeyLabel(): void {
+    const shortcut = this.hotkey.shortcut;
+    this.tray.setToolTip(shortcut ? `TransformAgent · ${shortcut}` : "TransformAgent");
+    this.captureLabel = shortcut ? `框选翻译（${shortcut}）` : "框选翻译";
+    this.tray.setContextMenu(this.buildMenu());
+  }
+
+  openHotkeySettings(): void {
+    void openHotkeyDialog(
+      {
+        currentText: this.settings.hotkey(),
+        parse: (text) => Shortcut.parse(text),
+        register: (shortcut) => this.hotkey.register(shortcut),
+        updateLabel: () => this.updateHotkeyLabel(),
+        save: (text) => this.settings.saveHotkey(text),
+      },
+      this.parentWindow(),
+    );
+  }
+
+  async select(): Promise<void> {
+    if (this.overlay.visible) {
+      this.overlay.close();
+      return;
+    }
+    const previousWindowVisible = this.window.visible;
+    this.dismiss();
+    if (previousWindowVisible) {
+      flushDesktop();
+    }
+    let capture: { display: Display; frame: ScreenFrame };
+    try {
+      capture = await captureAtCursor();
+    } catch {
+      this.notify("截取屏幕失败，请重试。");
+      return;
+    }
+    const { display, frame } = capture;
+    await this.overlay.open(frame, display, {
+      onSelected: (rect) => this.onSelected(frame, display, rect),
+      onCancelled: () => {
+        // The overlay manager already closed the window.
+      },
+    });
+  }
+
+  private onSelected(frame: ScreenFrame, display: Display, rect: Rect): void {
+    this.started = performance.now();
+    const anchor: Rect = {
+      x: rect.x + display.bounds.x,
+      y: rect.y + display.bounds.y,
+      width: rect.width,
+      height: rect.height,
+    };
+    const cropped = frame.crop(rect, display.size.width, display.size.height);
+    this.window.open(display, anchor, { width: rect.width, height: rect.height });
+    const image = encodePng(cropped.data, cropped.width, cropped.height);
+    if (this.ocrRunning) {
+      // Keep just the latest crop while a previous native inference exits.
+      this.pending = { requestId: this.requestId, image };
+    } else {
+      this.runOcr(this.requestId, image);
+    }
+  }
+
+  private runOcr(requestId: number, image: Uint8Array): void {
+    this.ocrRunning = true;
+    this.ocr.submit(requestId, image);
+  }
+
+  private onOcrFinished(requestId: number, text: string, error: string): void {
+    this.ocrRunning = false;
+    if (this.pending !== null) {
+      const pending = this.pending;
+      this.pending = null;
+      this.runOcr(pending.requestId, pending.image);
+    }
+    if (requestId !== this.requestId) return;
+    this.logElapsed("ocr");
+    if (error) {
+      this.window.setStatus(error);
+    } else if (!text.trim()) {
+      this.window.setStatus("未识别到文字，请重新框选。");
+    } else {
+      this.source = text;
+      this.window.setOriginal(text);
+      this.translate();
+    }
+  }
+
+  translate(): void {
+    if (!this.source) return;
+    let config: TranslationConfig;
+    try {
+      config = this.settings.config();
+    } catch {
+      this.window.setStatus("无法读取 API 设置，请检查配置。", { configure: true });
+      return;
+    }
+    if (!config.key) {
+      this.window.setStatus("请配置 API Key 后重试。", { retry: true, configure: true });
+      return;
+    }
+    this.cancelTranslation();
+    this.received = "";
+    this.firstSentence = false;
+    this.window.clearTranslation();
+    this.window.setStatus("正在翻译…");
+    const requestId = this.requestId;
+    const request = this.client.start(config, this.source);
+    this.request = request;
+    request.onDelta = (text) => this.onDelta(requestId, text);
+    request.onSucceeded = () => this.onTranslated(requestId);
+    request.onFailed = (message) => this.onError(requestId, message);
+  }
+
+  private onDelta(requestId: number, text: string): void {
+    if (requestId === this.requestId) {
+      this.window.appendTranslation(text);
+      this.received += text;
+      if (!this.firstSentence && SENTENCE_END.test(this.received)) {
+        this.firstSentence = true;
+        this.logElapsed("first_sentence");
+      }
+    }
+  }
+
+  private onTranslated(requestId: number): void {
+    if (requestId === this.requestId) {
+      this.request = null;
+      if (!this.firstSentence) {
+        this.logElapsed("first_sentence");
+      }
+      this.logElapsed("complete");
+      this.window.setStatus("翻译完成");
+    }
+  }
+
+  private onError(requestId: number, message: string): void {
+    if (requestId === this.requestId) {
+      this.request = null;
+      this.window.setStatus(message, { retry: true, configure: true });
+    }
+  }
+
+  private logElapsed(phase: string): void {
+    console.log(`${phase} elapsed_ms=${Math.round(performance.now() - this.started)}`);
+  }
+
+  private cancelTranslation(): void {
+    if (this.request !== null) {
+      this.request.cancel();
+      this.request = null;
+    }
+  }
+
+  dismiss(): void {
+    this.requestId += 1;
+    this.source = "";
+    this.pending = null;
+    this.cancelTranslation();
+    this.window.hide();
+  }
+
+  openSettings(): void {
+    void openSettingsDialog(
+      this.settings,
+      this.parentWindow(),
+      () => {
+        if (this.source) this.translate();
+      },
+    );
+  }
+
+  private parentWindow(): BrowserWindow | null {
+    return this.window.visible ? this.window.browserWindow : null;
+  }
+  close(): void {
+    this.overlay.close();
+    this.dismiss();
+    this.hotkey.close();
+    this.tray.destroy();
+    this.window.close();
+    void this.ocr.close();
+  }
+}
+
+function encodePng(data: Uint8Array, width: number, height: number): Uint8Array {
+  const bitmap = nativeImage.createFromBitmap(Buffer.from(data), { width, height });
+  const png = bitmap.toPNG();
+  return new Uint8Array(png.buffer, png.byteOffset, png.byteLength);
+}
