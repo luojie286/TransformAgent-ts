@@ -2,9 +2,11 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
+import { ChordState, Shortcut } from "../src/core/hotkey.js";
 import { CredentialError } from "../src/core/settings.js";
 import { WindowsCredentialStore } from "../src/platform/credentials.js";
 import { WindowsEnvironment } from "../src/platform/environment.js";
+import { KeyboardHook } from "../src/platform/keyboard.js";
 import { JsonSettingsStore } from "../src/platform/settings-store.js";
 
 const isWindows = process.platform === "win32";
@@ -81,5 +83,17 @@ describe.skipIf(!isWindows)("Windows user environment", () => {
     const environment = new WindowsEnvironment();
     expect(typeof environment.userGet("Path")).toBe("string");
     expect(environment.userGet("TransformAgent-Missing-Variable")).toBe("");
+  });
+});
+
+describe.skipIf(!isWindows)("keyboard chord hook", () => {
+  it("registers the low-level hook callback and removes it cleanly", () => {
+    // Regression: koffi.register requires a pointer-to-prototype type; the
+    // wrong type made every chord shortcut save fail silently.
+    const hook = new KeyboardHook();
+    hook.arm(new ChordState(Shortcut.parse("Alt+A+S")), () => {});
+    expect(hook.install()).toBe(true);
+    expect(hook.install()).toBe(true);
+    hook.close();
   });
 });

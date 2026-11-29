@@ -13,6 +13,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.renderer.json --noEmit",
     "start": "npm run build && electron .",
     "test": "vitest run",
+    "test:desktop": "npm run build && electron tests/desktop/hotkey-dialog.mjs",
     "prepare-models": "node scripts/prepare-models.ts",
     "dist": "npm run build && node scripts/prepare-models.ts && electron-builder --win"
   },
