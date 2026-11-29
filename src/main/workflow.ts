@@ -118,8 +118,8 @@ export class Workflow {
     this.tray.setContextMenu(this.buildMenu());
   }
 
-  openHotkeySettings(): void {
-    void openHotkeyDialog(
+  openHotkeySettings(): Promise<BrowserWindow> {
+    return openHotkeyDialog(
       {
         currentText: this.settings.hotkey(),
         parse: (text) => Shortcut.parse(text),
