@@ -68,7 +68,7 @@ export class KeyboardHook {
       }
       return Number(CallNextHookEx(this.hookHandle, nCode, wParam, lParam));
     };
-    this.callbackPointer = koffi.register(handler, HOOKPROC);
+    this.callbackPointer = koffi.register(handler, koffi.pointer(HOOKPROC));
     const handle = SetWindowsHookExW(WH_KEYBOARD_LL, this.callbackPointer, GetModuleHandleW(null), 0);
     if (!handle) {
       koffi.unregister(this.callbackPointer);
