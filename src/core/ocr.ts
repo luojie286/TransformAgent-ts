@@ -1,5 +1,5 @@
 /**
- * Local OCR and the reading-order line merge.
+ * Local OCR and reading-order text reconstruction.
  *
  * Ported from the Python reference (`transformagent/ocr.py`): the engine is
  * RapidOCR on PP-OCRv5 mobile ONNX models, one worker runs it. The TypeScript
@@ -29,13 +29,62 @@ export interface RecognizedItem {
   box: { x: number; y: number; width: number; height: number };
 }
 
+interface TextLine {
+  text: string;
+  left: number;
+  top: number;
+  bottom: number;
+}
+
+const NON_PROSE = /[^\p{Script=Latin}\p{Mark}\p{N}\p{P}\p{Zs}]|[{}\[\]<>\\=|`]|\s--\w/u;
+const SENTENCE_END = /[.!?:;…]["'”’)]*$/;
+
+function lineSeparator(previous: TextLine, next: TextLine): string {
+  const before = previous.text.trim();
+  const after = next.text.trim();
+  // Apply paragraph recovery to English prose. Other scripts and recognizable
+  // list or code lines retain the OCR line breaks.
+  if (
+    !/^[a-z]/i.test(before) ||
+    !/^[a-z]/i.test(after) ||
+    NON_PROSE.test(before) ||
+    NON_PROSE.test(after) ||
+    before.split(/\s+/).length < 3
+  ) {
+    return "\n";
+  }
+
+  const height = Math.max(previous.bottom - previous.top, 1);
+  const nextHeight = Math.max(next.bottom - next.top, 1);
+  const smallerHeight = Math.min(height, nextHeight);
+  if (
+    next.top <= previous.top ||
+    Math.abs(next.left - previous.left) > 0.5 * smallerHeight ||
+    Math.max(height, nextHeight) > 1.5 * smallerHeight
+  ) {
+    return "\n";
+  }
+
+  // Use the detected line height as the scale across DPI and font sizes.
+  const gap = next.top - previous.bottom;
+  if (gap > 1.75 * height) return "\n\n";
+  if (
+    gap >= -0.2 * height &&
+    gap <= 1.25 * height &&
+    /^[a-z]/.test(after) &&
+    !SENTENCE_END.test(before)
+  ) {
+    return " ";
+  }
+  return "\n";
+}
+
 /**
- * Join recognized boxes into lines. The engine returns regions in reading
- * order; text regions on the same line may be separate boxes, including on
- * small GitHub fonts. Boxes join with a single space, lines with newlines.
+ * The engine returns regions in reading order, and one visual line may have
+ * several boxes. Assemble the lines before looking for wrapped paragraphs.
  */
 export function mergeLines(items: readonly RecognizedItem[]): string {
-  const lines: string[][] = [];
+  const lines: TextLine[] = [];
   let previous: { left: number; center: number; height: number } | null = null;
   for (const item of items) {
     const top = item.box.y;
@@ -48,13 +97,22 @@ export function mergeLines(items: readonly RecognizedItem[]): string {
       left > previous.left &&
       Math.abs(center - previous.center) < 0.5 * Math.max(height, previous.height);
     if (sameLine) {
-      lines[lines.length - 1].push(item.text);
+      const line = lines[lines.length - 1];
+      line.text += ` ${item.text}`;
+      line.top = Math.min(line.top, top);
+      line.bottom = Math.max(line.bottom, bottom);
     } else {
-      lines.push([item.text]);
+      lines.push({ text: item.text, left, top, bottom });
     }
     previous = { left, center, height };
   }
-  return lines.map((line) => line.join(" ")).join("\n");
+
+  const text: string[] = [];
+  for (const [index, line] of lines.entries()) {
+    if (index > 0) text.push(lineSeparator(lines[index - 1], line));
+    text.push(line.text);
+  }
+  return text.join("");
 }
 
 // Warm-up image ("Local OCR" on white) embedded so first use does not pay the

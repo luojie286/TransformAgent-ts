@@ -41,6 +41,34 @@ describe("mergeLines", () => {
       ]),
     ).toBe("first\nsecond");
   });
+
+  it("keeps a paragraph gap after joining a wrapped line", () => {
+    const box = (y: number) => ({ x: 10, y, width: 440, height: 20 });
+    expect(
+      mergeLines([
+        { text: "The release adds a search panel for browsing", box: box(0) },
+        { text: "large collections without leaving the current view.", box: box(30) },
+        { text: "Keyboard shortcuts work across the entire window.", box: box(95) },
+      ]),
+    ).toBe(
+      "The release adds a search panel for browsing large collections without leaving the current view.\n\n" +
+        "Keyboard shortcuts work across the entire window.",
+    );
+  });
+
+  it.each([
+    { kind: "indentation", second: "another indented block follows", x: 34 },
+    { kind: "a list marker", second: "- review the updated changelog", x: 10 },
+    { kind: "a code marker", second: "total = count(items)", x: 10 },
+  ])("keeps the line break before $kind", ({ second, x }) => {
+    const first = "The current implementation leaves this line unfinished";
+    expect(
+      mergeLines([
+        { text: first, box: { x: 10, y: 0, width: 440, height: 20 } },
+        { text: second, box: { x, y: 30, width: 300, height: 20 } },
+      ]),
+    ).toBe(`${first}\n${second}`);
+  });
 });
 
 describe("model prerequisites", () => {
@@ -80,6 +108,14 @@ describe.skipIf(!modelsPresent)("real OCR on the fixture images", () => {
       "This pull request fixes a race condition in React.",
       "Run GitHub Actions to verify the fix.",
     ]);
+  });
+
+  it("reconstructs paragraphs from wrapped English in a real image", async () => {
+    const text = await recognizer.recognize(await readFile(join(fixtures, "wrapped_english.png")));
+    expect(text).toBe(
+      "The release adds a search panel for browsing large collections without leaving the current view.\n\n" +
+        "Keyboard shortcuts work across the entire window.",
+    );
   });
 
   it("reads the Japanese fixture", async () => {
