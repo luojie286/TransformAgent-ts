@@ -1,5 +1,5 @@
 /**
- * Local OCR and the reading-order line merge.
+ * Local OCR and reading-order text reconstruction.
  *
  * Ported from the Python reference (`transformagent/ocr.py`): the engine is
  * RapidOCR on PP-OCRv5 mobile ONNX models, one worker runs it. The TypeScript
@@ -29,32 +29,149 @@ export interface RecognizedItem {
   box: { x: number; y: number; width: number; height: number };
 }
 
+interface TextLine {
+  text: string;
+  left: number;
+  right: number;
+  top: number;
+  bottom: number;
+}
+
+// Normalize distances by detected text-box height so the rules apply across
+// font sizes and display scales. The wide-gap fallback covers short samples
+// where there are too few ordinary line gaps to infer the local spacing.
+const SAME_LINE_CENTER_TOLERANCE = 0.5;
+const LEFT_ALIGNMENT_TOLERANCE = 0.5;
+const MAX_LINE_HEIGHT_RATIO = 1.5;
+const MAX_LINE_OVERLAP = 0.2;
+const MAX_WRAP_GAP = 1.25;
+const FALLBACK_PARAGRAPH_GAP = 1.75;
+const PARAGRAPH_GAP_MARGIN = 0.8;
+const MIN_WRAP_WIDTH_RATIO = 0.8;
+
+const LATIN_TEXT = /^(?=.*\p{Script=Latin})[\p{Script=Latin}\p{M}\p{N}\p{P}\p{S}\p{Zs}]+$/u;
+const BARE_WORD = /^[\p{L}\p{M}]+$/u;
+const NON_PROSE = /[^\p{Script=Latin}\p{M}\p{N}\p{P}\p{Zs}\p{Sc}°]|[{}\[\]<>\\=|`]|\s--\w/u;
+const SENTENCE_END = /[.!?:;…]["'”’)]*$/;
+const WORD_HYPHEN = /\p{L}[-\u2010]$/u;
+
+function alignedGap(previous: TextLine, next: TextLine): number | null {
+  const before = previous.text.trim();
+  const after = next.text.trim();
+  if (!LATIN_TEXT.test(before) || !LATIN_TEXT.test(after)) return null;
+  // Consecutive unpunctuated one-word labels retain their original line break.
+  if (BARE_WORD.test(before) && BARE_WORD.test(after)) return null;
+
+  const height = Math.max(previous.bottom - previous.top, 1);
+  const nextHeight = Math.max(next.bottom - next.top, 1);
+  const smallerHeight = Math.min(height, nextHeight);
+  const gap = (next.top - previous.bottom) / height;
+  if (
+    next.top <= previous.top ||
+    Math.abs(next.left - previous.left) > LEFT_ALIGNMENT_TOLERANCE * smallerHeight ||
+    Math.max(height, nextHeight) > MAX_LINE_HEIGHT_RATIO * smallerHeight ||
+    gap < -MAX_LINE_OVERLAP
+  ) {
+    return null;
+  }
+  return gap;
+}
+
+function softWrapSeparator(previous: TextLine, next: TextLine, gap: number, widest: number): string {
+  const before = previous.text.trim();
+  const after = next.text.trim();
+  // A short line can be a list item even when OCR missed its bullet. Compare
+  // with the width of this paragraph before treating it as a visual wrap.
+  if (
+    gap > MAX_WRAP_GAP ||
+    previous.right - previous.left < widest * MIN_WRAP_WIDTH_RATIO ||
+    !/^\p{Script=Latin}/u.test(before) ||
+    !/^\p{Ll}/u.test(after) ||
+    NON_PROSE.test(before) ||
+    NON_PROSE.test(after) ||
+    SENTENCE_END.test(before) ||
+    before.split(/\s+/).length < 3
+  ) {
+    return "\n";
+  }
+  // A printed hyphen may belong to a compound, so keep the glyph and join
+  // the continuation directly to it.
+  return WORD_HYPHEN.test(before) ? "" : " ";
+}
+
+function paragraphGap(gaps: readonly number[]): number {
+  // Exclude likely paragraph gaps and ignore overlap when estimating ordinary
+  // inter-line spacing. The median tolerates some variation in OCR box padding.
+  const ordinary = gaps.filter((gap) => gap >= 0 && gap <= MAX_WRAP_GAP).sort((a, b) => a - b);
+  if (ordinary.length < 2) return FALLBACK_PARAGRAPH_GAP;
+  const lower = Math.floor((ordinary.length - 1) / 2);
+  const upper = Math.floor(ordinary.length / 2);
+  const median = (ordinary[lower] + ordinary[upper]) / 2;
+  return Math.min(FALLBACK_PARAGRAPH_GAP, median + PARAGRAPH_GAP_MARGIN);
+}
+
+function formatRun(lines: readonly TextLine[], gaps: readonly number[]): string {
+  const threshold = paragraphGap(gaps);
+  const paragraphs: string[] = [];
+  let start = 0;
+  for (let end = 1; end <= lines.length; end++) {
+    if (end < lines.length && gaps[end - 1] <= threshold) continue;
+    const paragraph = lines.slice(start, end);
+    const widest = paragraph.reduce((width, line) => Math.max(width, line.right - line.left), 1);
+    const text = paragraph.map((line, index) => {
+      if (index === 0) return line.text;
+      return softWrapSeparator(paragraph[index - 1], line, gaps[start + index - 1], widest) + line.text;
+    });
+    paragraphs.push(text.join(""));
+    start = end;
+  }
+  return paragraphs.join("\n\n");
+}
+
 /**
- * Join recognized boxes into lines. The engine returns regions in reading
- * order; text regions on the same line may be separate boxes, including on
- * small GitHub fonts. Boxes join with a single space, lines with newlines.
+ * The engine returns regions in reading order, and one visual line may have
+ * several boxes. Assemble the lines before looking for wrapped paragraphs.
  */
 export function mergeLines(items: readonly RecognizedItem[]): string {
-  const lines: string[][] = [];
+  const lines: TextLine[] = [];
   let previous: { left: number; center: number; height: number } | null = null;
   for (const item of items) {
     const top = item.box.y;
     const bottom = item.box.y + item.box.height;
     const left = item.box.x;
+    const right = left + item.box.width;
     const center = (top + bottom) / 2;
     const height = Math.max(bottom - top, 1);
     const sameLine =
       previous !== null &&
       left > previous.left &&
-      Math.abs(center - previous.center) < 0.5 * Math.max(height, previous.height);
+      Math.abs(center - previous.center) < SAME_LINE_CENTER_TOLERANCE * Math.max(height, previous.height);
     if (sameLine) {
-      lines[lines.length - 1].push(item.text);
+      const line = lines[lines.length - 1];
+      line.text += ` ${item.text}`;
+      line.right = Math.max(line.right, right);
+      line.top = Math.min(line.top, top);
+      line.bottom = Math.max(line.bottom, bottom);
     } else {
-      lines.push([item.text]);
+      lines.push({ text: item.text, left, right, top, bottom });
     }
     previous = { left, center, height };
   }
-  return lines.map((line) => line.join(" ")).join("\n");
+
+  const runs: string[] = [];
+  for (let start = 0; start < lines.length;) {
+    const gaps: number[] = [];
+    let end = start + 1;
+    while (end < lines.length) {
+      const gap = alignedGap(lines[end - 1], lines[end]);
+      if (gap === null) break;
+      gaps.push(gap);
+      end++;
+    }
+    runs.push(formatRun(lines.slice(start, end), gaps));
+    start = end;
+  }
+  return runs.join("\n");
 }
 
 // Warm-up image ("Local OCR" on white) embedded so first use does not pay the

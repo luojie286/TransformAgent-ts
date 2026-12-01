@@ -46,6 +46,19 @@ def main():
         "white",
         "black",
     )
+    render(
+        out / "wrapped_english.png",
+        [
+            "The release adds a search panel for browsing",
+            "large collections without leaving the current view.",
+            "",
+            "Keyboard shortcuts work across the entire window.",
+        ],
+        "segoeui.ttf",
+        "white",
+        "black",
+        size=(840, 180),
+    )
     Image.new("RGB", (300, 100), "white").save(out / "blank_white.png")
 
     warm = Image.new("RGB", (270, 76), "white")
