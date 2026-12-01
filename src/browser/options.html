@@ -15,6 +15,9 @@
       </p>
 
       <form id="options-form">
+        <label class="field-label" for="target-language">目标语种</label>
+        <select class="field-input" id="target-language" name="targetLanguage" disabled></select>
+
         <label class="field-label" for="api-key">DeepSeek API 密钥</label>
         <input
           class="field-input"
@@ -23,7 +26,8 @@
           type="password"
           autocomplete="off"
           spellcheck="false"
-          required
+          placeholder="更换密钥时填写"
+          disabled
         />
 
         <div class="actions">
