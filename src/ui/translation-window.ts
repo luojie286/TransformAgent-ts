@@ -12,11 +12,15 @@ export interface TranslationWindowHandlers {
   onDismiss(): void;
   onRetry(): void;
   onConfigure(): void;
+  onCopy(format: CopyFormat): void;
 }
+
+export type CopyFormat = "translation" | "bilingual";
 
 export interface StatusOptions {
   retry?: boolean;
   configure?: boolean;
+  copy?: "ready" | "busy";
 }
 
 export class TranslationWindow {
@@ -48,6 +52,9 @@ export class TranslationWindow {
     this.window.webContents.ipc.on("translation:close", () => handlers.onDismiss());
     this.window.webContents.ipc.on("translation:retry", () => handlers.onRetry());
     this.window.webContents.ipc.on("translation:settings", () => handlers.onConfigure());
+    this.window.webContents.ipc.on("translation:copy", (_event, format: unknown) => {
+      if (format === "translation" || format === "bilingual") handlers.onCopy(format);
+    });
     this.window.on("close", (event) => {
       event.preventDefault();
       handlers.onDismiss();
@@ -112,6 +119,7 @@ export class TranslationWindow {
       text,
       retry: options.retry ?? false,
       configure: options.configure ?? false,
+      copy: options.copy ?? "hidden",
     });
     if (this.visible) this.fitToScreen();
   }

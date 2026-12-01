@@ -45,12 +45,17 @@ button {
   cursor: pointer;
 }
 
-button:hover {
+button:enabled:hover {
   background: #a13a4c;
 }
 
-button:active {
+button:enabled:active {
   background: #6e2231;
+}
+
+button:disabled {
+  opacity: 0.6;
+  cursor: default;
 }
 
 main {

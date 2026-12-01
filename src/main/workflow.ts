@@ -27,7 +27,7 @@ import { createDesktopTranslationClient } from "../platform/translation-client.j
 import { openHotkeyDialog, openSettingsDialog } from "../ui/dialogs.js";
 import { SelectionOverlay } from "../ui/overlay.js";
 import { iconPath } from "../ui/paths.js";
-import { TranslationWindow } from "../ui/translation-window.js";
+import { TranslationWindow, type CopyFormat } from "../ui/translation-window.js";
 
 const SENTENCE_END = /[。！？!?]|\.(?=\s)/;
 
@@ -36,6 +36,7 @@ export interface WorkflowDeps {
   client?: TranslationClient;
   ocrDirectory?: string;
   readClipboardText?: () => Promise<string>;
+  writeClipboardText?: (text: string) => Promise<void>;
   captureScreen?: typeof captureAtCursor;
 }
 
@@ -43,6 +44,7 @@ export class Workflow {
   private readonly settings: Settings;
   private readonly client: TranslationClient;
   private readonly readClipboardText: () => Promise<string>;
+  private readonly writeClipboardText: (text: string) => Promise<void>;
   private readonly captureScreen: typeof captureAtCursor;
   private readonly window: TranslationWindow;
   private readonly overlay = new SelectionOverlay();
@@ -59,6 +61,8 @@ export class Workflow {
   private started = 0;
   private firstSentence = false;
   private received = "";
+  private completedTranslation: { original: string; translated: string } | null = null;
+  private copying = false;
 
   constructor(deps: WorkflowDeps = {}) {
     this.settings =
@@ -70,11 +74,13 @@ export class Workflow {
       });
     this.client = deps.client ?? createDesktopTranslationClient();
     this.readClipboardText = deps.readClipboardText ?? (() => clipboard.readText());
+    this.writeClipboardText = deps.writeClipboardText ?? ((text) => clipboard.writeText(text));
     this.captureScreen = deps.captureScreen ?? captureAtCursor;
     this.window = new TranslationWindow({
       onDismiss: () => this.dismiss(),
       onRetry: () => this.translate(),
       onConfigure: () => this.openSettings(),
+      onCopy: (format) => this.copyTranslation(format),
     });
     this.ocr = new OcrQueue(deps.ocrDirectory ?? modelDirectory());
     this.ocr.onResult = (result) =>
@@ -254,6 +260,7 @@ export class Workflow {
 
   translate(): void {
     if (!this.source) return;
+    this.completedTranslation = null;
     let config: TranslationConfig;
     try {
       config = this.settings.config();
@@ -296,7 +303,8 @@ export class Workflow {
         this.logElapsed("first_sentence");
       }
       this.logElapsed("complete");
-      this.window.setStatus("翻译完成");
+      this.completedTranslation = { original: this.source, translated: this.received };
+      this.window.setStatus("翻译完成", { copy: this.copying ? "busy" : "ready" });
     }
   }
 
@@ -304,6 +312,29 @@ export class Workflow {
     if (requestId === this.requestId) {
       this.request = null;
       this.window.setStatus(message, { retry: true, configure: true });
+    }
+  }
+
+  private async copyTranslation(format: CopyFormat): Promise<void> {
+    const completed = this.completedTranslation;
+    if (!completed || this.copying) return;
+    const text = format === "bilingual" ? `${completed.original}\n\n${completed.translated}` : completed.translated;
+    this.copying = true;
+    this.window.setStatus("正在复制…", { copy: "busy" });
+    let message = format === "bilingual" ? "双语文本已复制。" : "译文已复制。";
+    try {
+      await this.writeClipboardText(text);
+    } catch {
+      message = "复制失败，请重试。";
+    } finally {
+      this.copying = false;
+    }
+
+    if (this.completedTranslation === completed) {
+      this.window.setStatus(message, { copy: "ready" });
+    } else if (this.completedTranslation) {
+      // The earlier write can finish after a newer translation is displayed.
+      this.window.setStatus("翻译完成", { copy: "ready" });
     }
   }
 
@@ -322,6 +353,7 @@ export class Workflow {
     this.requestId += 1;
     this.source = "";
     this.sourceDeadlineMs = undefined;
+    this.completedTranslation = null;
     this.pending = null;
     this.cancelTranslation();
     this.window.hide();
