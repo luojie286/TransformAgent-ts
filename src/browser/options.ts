@@ -1,4 +1,4 @@
-import { API_KEY_STORAGE, readApiKey, storageReady } from "./api-key.js";
+import { API_KEY_STORAGE, readApiKey, StorageProtectionError, storageReady } from "./api-key.js";
 
 const form = document.querySelector<HTMLFormElement>("#options-form")!;
 const input = document.querySelector<HTMLInputElement>("#api-key")!;
@@ -6,6 +6,7 @@ const save = document.querySelector<HTMLButtonElement>("#save-btn")!;
 const remove = document.querySelector<HTMLButtonElement>("#delete-btn")!;
 const status = document.querySelector<HTMLParagraphElement>("#status")!;
 let hasKey = false;
+let storageBlocked = false;
 
 function setStatus(message: string, kind: "ok" | "err" | "" = ""): void {
   status.textContent = message;
@@ -14,16 +15,21 @@ function setStatus(message: string, kind: "ok" | "err" | "" = ""): void {
 }
 
 function setBusy(busy: boolean): void {
-  save.disabled = busy;
-  remove.disabled = busy || !hasKey;
+  save.disabled = busy || storageBlocked;
+  remove.disabled = save.disabled || !hasKey;
 }
 
 async function initialize(): Promise<void> {
   try {
     hasKey = Boolean(await readApiKey());
     setStatus(hasKey ? "已保存 API 密钥。" : "请输入 DeepSeek API 密钥。");
-  } catch {
-    setStatus("无法读取设置，请重新打开此页。", "err");
+  } catch (error) {
+    if (error instanceof StorageProtectionError) {
+      storageBlocked = true;
+      setStatus(error.message, "err");
+    } else {
+      setStatus("无法读取设置，请重新打开此页。", "err");
+    }
   } finally {
     setBusy(false);
   }

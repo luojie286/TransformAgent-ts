@@ -1,4 +1,4 @@
-type PageTranslationCommand = { type: "toggle-page"; hasKey: boolean };
+type PageTranslationCommand = { type: "toggle-page"; hasKey: boolean; maxSourceLength: number };
 type PageTranslationStatus = "on" | "off" | "needs-key";
 
 type PageTranslationJob =

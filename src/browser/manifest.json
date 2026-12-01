@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "TransformAgent 网页翻译",
   "version": "0.1.0",
-  "minimum_chrome_version": "106",
+  "minimum_chrome_version": "140",
   "description": "在网页正文段落下方显示简体中文译文。",
   "background": {
     "service_worker": "browser/background.js",

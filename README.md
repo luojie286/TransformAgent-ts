@@ -6,6 +6,8 @@ Windows 11 x64 屏幕翻译工具。默认按 `Ctrl+Alt+Shift+Y`，在光标所�
 
 ## Chrome 和 Edge 网页翻译
 
+需要 Chrome 或 Edge 140 及以上版本，以限制内容脚本访问扩展存储中的密钥。
+
 1. 执行 `npm ci` 和 `npm run build:browser`。
 2. 在 Chrome 的 `chrome://extensions` 或 Edge 的 `edge://extensions` 打开开发者模式，选择 **加载已解压的扩展程序**，打开 `dist/browser-extension`。
 3. 打开一篇外文网页，点击工具栏的 **TransformAgent 网页翻译**。首次使用时，在打开的设置页保存 DeepSeek API 密钥，然后回到原网页再次点击扩展图标。

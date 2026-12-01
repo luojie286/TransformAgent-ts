@@ -1,8 +1,12 @@
 import { DEFAULT_MODEL, DEEPSEEK_ENDPOINT, TranslationClient, type TranslationRequest } from "../core/translation.js";
-import { readApiKey } from "./api-key.js";
+import { readApiKey, StorageProtectionError } from "./api-key.js";
+import { MAX_SOURCE_LENGTH } from "./limits.js";
 
-const MAX_SOURCE_LENGTH = 6000;
 const client = new TranslationClient({ deadlineMs: 25_000 });
+
+function settingsError(error: unknown): string {
+  return error instanceof StorageProtectionError ? error.message : "无法读取翻译设置。";
+}
 
 async function setAction(tabId: number, badge: string, title: string): Promise<void> {
   await Promise.all([
@@ -21,8 +25,8 @@ chrome.action.onClicked.addListener(async (tab) => {
   let hasKey: boolean;
   try {
     hasKey = Boolean(await readApiKey());
-  } catch {
-    await setAction(tabId, "!", "无法读取翻译设置");
+  } catch (error) {
+    await setAction(tabId, "!", settingsError(error));
     return;
   }
 
@@ -31,7 +35,9 @@ chrome.action.onClicked.addListener(async (tab) => {
       target: { tabId },
       files: ["browser/content.js"],
     });
-    const command: PageTranslationCommand = { type: "toggle-page", hasKey };
+    // The injected classic script gets its limit from the worker instead of
+    // importing a second runtime copy of the constraint.
+    const command: PageTranslationCommand = { type: "toggle-page", hasKey, maxSourceLength: MAX_SOURCE_LENGTH };
     const status: PageTranslationStatus = await chrome.tabs.sendMessage(tabId, command, {
       documentId: frame.documentId,
     });
@@ -61,13 +67,22 @@ chrome.runtime.onConnect.addListener((port) => {
   }
 
   const pending = new Map<number, { request?: TranslationRequest }>();
-  function finish(result: PageTranslationResult): void {
-    if (!pending.delete(result.id)) return;
+  function reply(result: PageTranslationResult): void {
     try {
       port.postMessage(result);
     } catch {
       // The tab may have navigated before the disconnect event arrived.
     }
+  }
+
+  function cancel(id: number): void {
+    const job = pending.get(id);
+    pending.delete(id);
+    job?.request?.cancel();
+  }
+
+  function finish(result: PageTranslationResult): void {
+    if (pending.delete(result.id)) reply(result);
   }
 
   port.onDisconnect.addListener(() => {
@@ -80,14 +95,23 @@ chrome.runtime.onConnect.addListener((port) => {
     const job = message as PageTranslationJob;
     if (!Number.isSafeInteger(job.id) || job.id < 0) return;
     if (job.type === "cancel") {
-      pending.get(job.id)?.request?.cancel();
-      pending.delete(job.id);
+      cancel(job.id);
+      return;
+    }
+    // A reply frees the content script's slot. On collision, cancel the old
+    // job too so both requests cannot publish a result for the same ID.
+    if (pending.has(job.id)) {
+      cancel(job.id);
+      reply({ id: job.id, error: "收到重复的翻译请求，请重试。" });
       return;
     }
     if (job.type !== "translate" || typeof job.text !== "string" || !job.text.trim() ||
-        job.text.length > MAX_SOURCE_LENGTH || pending.has(job.id)) return;
+        job.text.length > MAX_SOURCE_LENGTH) {
+      reply({ id: job.id, error: "段落无效或超出长度限制，请重试。" });
+      return;
+    }
     if (pending.size >= 4) {
-      port.postMessage({ id: job.id, error: "翻译任务较多，请重试。" } satisfies PageTranslationResult);
+      reply({ id: job.id, error: "翻译任务较多，请重试。" });
       return;
     }
 
@@ -96,8 +120,8 @@ chrome.runtime.onConnect.addListener((port) => {
     let key: string;
     try {
       key = await readApiKey();
-    } catch {
-      if (pending.get(job.id) === active) finish({ id: job.id, error: "无法读取翻译设置。" });
+    } catch (error) {
+      if (pending.get(job.id) === active) finish({ id: job.id, error: settingsError(error) });
       return;
     }
     // A toggle or navigation can disconnect the page during the storage read.
@@ -113,7 +137,10 @@ chrome.runtime.onConnect.addListener((port) => {
     request.onDelta = (delta) => {
       translation += delta;
     };
-    request.onSucceeded = () => finish({ id: job.id, translation: translation.trim() });
+    request.onSucceeded = () => {
+      const text = translation.trim();
+      finish(text ? { id: job.id, translation: text } : { id: job.id, error: "模型没有返回译文，请重试。" });
+    };
     request.onFailed = (error) => finish({ id: job.id, error });
   });
 });

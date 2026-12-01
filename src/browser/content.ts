@@ -14,7 +14,6 @@
   ].join(",");
   const EXCLUDED_BLOCKS = `${EXCLUDED},a`;
   const MAX_CONCURRENT = 2;
-  const MAX_SOURCE_LENGTH = 6000;
 
   interface Paragraph {
     source: string;
@@ -24,6 +23,10 @@
   }
 
   function readSource(element: HTMLElement): string {
+    const header = element.closest("header");
+    if (!element.matches(BLOCKS) || element.closest(EXCLUDED_BLOCKS) || element.querySelector(BLOCKS) ||
+        (header && !header.closest(MAIN))) return "";
+
     const walker = document.createTreeWalker(element, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
       acceptNode(node) {
         if (node instanceof Element) {
@@ -43,7 +46,7 @@
   }
 
   function needsTranslation(source: string, element: HTMLElement): boolean {
-    if (source.length < 2 || source.length > MAX_SOURCE_LENGTH) return false;
+    if (source.length < 2) return false;
     const letters = source.match(/\p{L}/gu);
     if (!letters) return false;
     // For pages without language tags, kana distinguishes Japanese text from
@@ -54,10 +57,21 @@
     return han * 2 <= letters.length;
   }
 
+  function contentRoots(): Element[] {
+    const main = document.querySelector("main,[role='main']");
+    if (main) return [main];
+    const articles = Array.from(document.querySelectorAll("article"));
+    if (articles.length) return articles;
+    return document.body ? [document.body] : [];
+  }
+
   class PageTranslation {
     private readonly paragraphs = new Map<HTMLElement, Paragraph>();
     private readonly requests = new Map<number, HTMLElement>();
     private readonly outputs = new WeakSet<Node>();
+    private readonly dirtyBlocks = new Set<HTMLElement>();
+    private readonly dirtySubtrees = new Set<Element>();
+    private roots: Element[] = [];
     private readonly intersection = new IntersectionObserver((entries) => {
       for (const entry of entries) {
         const paragraph = this.paragraphs.get(entry.target as HTMLElement);
@@ -65,14 +79,12 @@
       }
       this.translateNearby();
     }, { rootMargin: "240px 0px" });
-    private readonly mutations = new MutationObserver((records) => {
-      // Appending our own translation must not trigger rescans indefinitely.
-      if (records.some((record) => record.removedNodes.length > 0 || record.addedNodes.length === 0 ||
-          Array.from(record.addedNodes).some((node) => !this.outputs.has(node)))) this.scheduleScan();
-    });
+    private readonly mutations = new MutationObserver((records) => this.invalidate(records));
     private timer: number | undefined;
     private port: chrome.runtime.Port | null = null;
     private nextId = 0;
+
+    constructor(private readonly maxSourceLength: number) {}
 
     start(): void {
       this.mutations.observe(document.documentElement, {
@@ -80,7 +92,7 @@
         childList: true,
         characterData: true,
         attributes: true,
-        attributeFilter: ["hidden", "aria-hidden", "contenteditable", "translate", "lang"],
+        attributeFilter: ["hidden", "aria-hidden", "contenteditable", "translate", "lang", "role", "style", "class"],
       });
       this.scan();
     }
@@ -95,9 +107,39 @@
       for (const paragraph of this.paragraphs.values()) paragraph.output?.remove();
       this.requests.clear();
       this.paragraphs.clear();
+      this.dirtyBlocks.clear();
+      this.dirtySubtrees.clear();
     }
 
-    private scheduleScan(): void {
+    private invalidate(records: MutationRecord[]): void {
+      for (const { type, target, addedNodes, removedNodes } of records) {
+        const added = Array.from(addedNodes).filter((node) => !this.outputs.has(node));
+        // Our own output insertions leave the source unchanged.
+        if (type === "childList" && added.length === 0 && removedNodes.length === 0) continue;
+        const element = target instanceof Element ? target : target.parentElement;
+        if (!element) continue;
+
+        // A changed descendant can affect the text or eligibility of its
+        // enclosing block, including when an inner paragraph was removed.
+        let block = element.closest<HTMLElement>(BLOCKS);
+        while (block) {
+          this.dirtyBlocks.add(block);
+          block = block.parentElement?.closest<HTMLElement>(BLOCKS) ?? null;
+        }
+        if (type === "attributes") {
+          this.dirtySubtrees.add(element);
+          // A role change can make a tracked element stop matching BLOCKS.
+          if (element instanceof HTMLElement && this.paragraphs.has(element)) this.dirtyBlocks.add(element);
+        }
+        for (const node of added) {
+          if (node instanceof Element) this.dirtySubtrees.add(node);
+        }
+        this.scheduleScan();
+      }
+    }
+
+    private scheduleScan(changedBlock?: HTMLElement): void {
+      if (changedBlock) this.dirtyBlocks.add(changedBlock);
       if (this.timer !== undefined) return;
       this.timer = window.setTimeout(() => {
         this.timer = undefined;
@@ -106,36 +148,53 @@
     }
 
     private scan(): void {
-      const main = document.querySelector("main,[role='main']");
-      const roots = main ? [main] : Array.from(document.querySelectorAll("article"));
-      if (!roots.length) roots.push(document.body);
-      const found = new Set<HTMLElement>();
-      for (const root of roots) {
-        for (const element of root.querySelectorAll<HTMLElement>(BLOCKS)) {
-          if (found.has(element) || element.closest(EXCLUDED_BLOCKS) || element.querySelector(BLOCKS)) continue;
-          const header = element.closest("header");
-          if (header && !header.closest(MAIN)) continue;
-
-          const source = readSource(element);
-          if (!needsTranslation(source, element)) continue;
-          found.add(element);
-          const previous = this.paragraphs.get(element);
-          if (previous?.source === source) {
-            if (previous.output && previous.output.parentNode !== element) element.append(previous.output);
-            continue;
-          }
-
-          // Recycled SPA nodes can still have a request for their old text.
-          if (previous) this.remove(element, previous);
-          this.paragraphs.set(element, { source, nearby: false, pending: null, output: null });
-          this.intersection.observe(element);
-        }
+      const roots = contentRoots();
+      if (roots.length !== this.roots.length || roots.some((root, index) => root !== this.roots[index])) {
+        // Full discovery is needed when the site replaces its main content.
+        this.roots = roots;
+        for (const root of roots) this.dirtySubtrees.add(root);
       }
 
       for (const [element, paragraph] of this.paragraphs) {
-        if (!found.has(element)) this.remove(element, paragraph);
+        if (!this.inScope(element)) this.remove(element, paragraph);
       }
+      for (const dirty of this.dirtySubtrees) {
+        if (!dirty.isConnected) continue;
+        for (const root of this.roots) {
+          const subtree = root.contains(dirty) ? dirty : dirty.contains(root) ? root : null;
+          if (!subtree) continue;
+          if (subtree.matches(BLOCKS)) this.dirtyBlocks.add(subtree as HTMLElement);
+          for (const block of subtree.querySelectorAll<HTMLElement>(BLOCKS)) this.dirtyBlocks.add(block);
+        }
+      }
+      this.dirtySubtrees.clear();
+      for (const block of this.dirtyBlocks) this.refreshBlock(block);
+      this.dirtyBlocks.clear();
       this.translateNearby();
+    }
+
+    private inScope(element: Element): boolean {
+      return element.isConnected && this.roots.some((root) => root.contains(element));
+    }
+
+    private refreshBlock(element: HTMLElement): void {
+      if (!this.inScope(element)) return;
+      const previous = this.paragraphs.get(element);
+      const source = readSource(element);
+      if (source.length > this.maxSourceLength || !needsTranslation(source, element)) {
+        if (previous) this.remove(element, previous);
+        return;
+      }
+
+      if (previous?.source === source) {
+        if (previous.output && previous.output.parentNode !== element) element.append(previous.output);
+        return;
+      }
+
+      // Recycled SPA nodes can still have a request for their old text.
+      if (previous) this.remove(element, previous);
+      this.paragraphs.set(element, { source, nearby: false, pending: null, output: null });
+      this.intersection.observe(element);
     }
 
     private remove(element: HTMLElement, paragraph: Paragraph): void {
@@ -175,9 +234,9 @@
       for (const [element, paragraph] of this.paragraphs) {
         if (this.requests.size >= MAX_CONCURRENT) return;
         if (!paragraph.nearby || paragraph.pending !== null || paragraph.output ||
-            !element.isConnected || !element.getClientRects().length || getComputedStyle(element).visibility !== "visible") continue;
+            !this.inScope(element) || !element.getClientRects().length || getComputedStyle(element).visibility !== "visible") continue;
         if (readSource(element) !== paragraph.source) {
-          this.scheduleScan();
+          this.scheduleScan(element);
           continue;
         }
 
@@ -197,10 +256,10 @@
       const paragraph = this.paragraphs.get(element);
       if (paragraph?.pending !== result.id) return;
       paragraph.pending = null;
-      if (element.isConnected && readSource(element) === paragraph.source) {
+      if (this.inScope(element) && readSource(element) === paragraph.source) {
         this.showResult(element, paragraph, result);
       } else {
-        this.scheduleScan();
+        this.scheduleScan(element);
       }
       if (continueQueue) this.translateNearby();
     }
@@ -250,7 +309,7 @@
     } else if (!command.hasKey) {
       status = "needs-key";
     } else {
-      page = new PageTranslation();
+      page = new PageTranslation(command.maxSourceLength);
       page.start();
       status = "on";
     }

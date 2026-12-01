@@ -11,5 +11,5 @@
     "rootDir": "src",
     "outDir": "dist/browser-extension"
   },
-  "include": ["src/browser"]
+  "include": ["src/browser", "src/core/translation.ts"]
 }

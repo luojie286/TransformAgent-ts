@@ -10,7 +10,7 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json && tsc -p tsconfig.renderer.json && node scripts/copy-static.mjs",
-    "build:browser": "tsc -p tsconfig.browser.json && node scripts/copy-browser-static.mjs",
+    "build:browser": "node scripts/copy-browser-static.mjs --clean && tsc -p tsconfig.browser.json && node scripts/copy-browser-static.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.renderer.json --noEmit && tsc -p tsconfig.browser.json --noEmit",
     "start": "npm run build && electron .",
     "test": "vitest run",
