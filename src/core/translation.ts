@@ -384,20 +384,25 @@ export class TranslationRequest {
   }
 }
 
+type FetchTranslation = (url: string, options: RequestInit) => Promise<Response>;
+
 export interface TranslationClientOptions {
   /** Inactivity budget between transferred bytes. */
   idleTimeoutMs?: number;
   /** Total budget for one request. */
   deadlineMs?: number;
+  fetch?: FetchTranslation;
 }
 
 export class TranslationClient {
   private readonly idleTimeoutMs: number;
   private readonly deadlineMs: number;
+  private readonly fetchTranslation: FetchTranslation;
 
   constructor(options: TranslationClientOptions = {}) {
     this.idleTimeoutMs = options.idleTimeoutMs ?? 15_000;
     this.deadlineMs = options.deadlineMs ?? 45_000;
+    this.fetchTranslation = options.fetch ?? ((url, init) => globalThis.fetch(url, init));
   }
 
   start(config: TranslationConfig, source: string): TranslationRequest {
@@ -418,12 +423,13 @@ export class TranslationClient {
         Accept: "text/event-stream",
       };
       if (config.key) headers["Authorization"] = `Bearer ${config.key}`;
-      const response = await fetch(config.endpoint, {
+      const response = await this.fetchTranslation(config.endpoint, {
         method: "POST",
         headers,
         body: JSON.stringify(requestPayload(config.model, source, { endpoint: config.endpoint })),
         // Never forward the key or source through a redirect target.
         redirect: "manual",
+        credentials: "omit",
         signal: request.signal,
       });
       if (request.isClosed) return;

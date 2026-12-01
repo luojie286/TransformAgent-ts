@@ -24,7 +24,7 @@ TypeScript 复刻自 Python/PySide6 版本，行为与界面保持一致：
 - **Electron + TypeScript**：托盘、框选覆盖层、翻译浮窗与设置窗口。
 - **ppu-paddle-ocr + onnxruntime-node**：本地 PP-OCRv5 OCR（与 Python 版相同的 ModelScope 模型，识别词典内嵌在 ONNX 元数据中）。识别在独立 worker 线程运行。
 - **koffi**：Windows Credential Manager（与 python-keyring 存储布局互通）、`WH_KEYBOARD_LL` 低级键盘钩子（支持 `Alt+A+S` 这类多普通键组合）、光标与 DWM 调用。
-- **Node fetch**：DeepSeek/Qwen-MT Chat Completions SSE 流式请求。
+- **Electron `net.fetch`**：桌面翻译沿用系统网络与代理设置，接收 DeepSeek/Qwen-MT 的 SSE 流式回复。
 
 ## 开发与运行
 
@@ -45,6 +45,8 @@ npm test
 ```
 
 测试包含翻译请求与 SSE 流解析、快捷键解析与组合键状态机、DPI 裁剪与浮窗几何、设置与凭据（真实 Windows 凭据管理器回路），以及使用 `tests/fixtures` 中固定合成图像的真实 OCR 验收。测试需要本机已按上文准备 OCR 模型。
+
+执行 `npm run test:network` 可用本地模拟服务验证桌面端的 SSE、重定向、Cookie 隔离和取消请求。
 
 ## 打包
 

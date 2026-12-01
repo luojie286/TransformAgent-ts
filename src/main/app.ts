@@ -4,13 +4,14 @@
  */
 
 import { app } from "electron";
+import { createDesktopTranslationClient } from "../platform/translation-client.js";
 import { Workflow } from "./workflow.js";
 
 async function main(): Promise<void> {
   // Windows toast notifications need an explicit AppUserModelID.
   app.setAppUserModelId("TransformAgent");
   await app.whenReady();
-  const workflow = new Workflow();
+  const workflow = new Workflow({ client: createDesktopTranslationClient() });
   app.on("window-all-closed", () => {
     // Keep running in the tray until the user quits.
   });
