@@ -23,7 +23,7 @@ export class TranslationWindow {
   private readonly window: BrowserWindow;
   private display: Display | null = null;
   private anchor: Rect = { x: 0, y: 0, width: 0, height: 0 };
-  private selectionSize: Size = { width: 0, height: 0 };
+  private preferredSize: Size = { width: 0, height: 0 };
   private rendererReady = false;
   private queued: Array<[channel: string, payload: unknown]> = [];
 
@@ -78,12 +78,12 @@ export class TranslationWindow {
     return this.window;
   }
 
-  open(display: Display, anchor: Rect, selectionSize: Size): void {
+  open(display: Display, anchor: Rect, size: Size, initialStatus = "正在识别…"): void {
     this.display = display;
     this.anchor = anchor;
-    this.selectionSize = selectionSize;
+    this.preferredSize = size;
     this.send("translation:open", undefined);
-    this.setStatus("正在识别…");
+    this.setStatus(initialStatus);
     this.fitToScreen();
     // WA_ShowWithoutActivating: show without stealing focus.
     this.window.showInactive();
@@ -92,6 +92,11 @@ export class TranslationWindow {
 
   setOriginal(text: string): void {
     this.send("translation:original", text);
+  }
+
+  setPreferredSize(size: Size): void {
+    this.preferredSize = size;
+    if (this.visible) this.fitToScreen();
   }
 
   clearTranslation(): void {
@@ -124,8 +129,8 @@ export class TranslationWindow {
     if (!this.display) return;
     // The side-by-side panes need room even for a one-line capture.
     const size: Size = {
-      width: Math.max(this.selectionSize.width, 420),
-      height: Math.max(this.selectionSize.height, 180),
+      width: Math.max(this.preferredSize.width, 420),
+      height: Math.max(this.preferredSize.height, 180),
     };
     const bounds = floatingGeometry(this.anchor, this.display.workArea, size);
     this.window.setBounds({

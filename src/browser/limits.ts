@@ -1,1 +1,1 @@
-export const MAX_SOURCE_LENGTH = 6000;
+export { MAX_SOURCE_LENGTH } from "../core/translation-limits.js";

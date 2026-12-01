@@ -413,9 +413,9 @@ export class TranslationClient {
     this.deadlineMs = options.deadlineMs ?? 45_000;
   }
 
-  start(config: TranslationConfig, source: string): TranslationRequest {
+  start(config: TranslationConfig, source: string, options: { deadlineMs?: number } = {}): TranslationRequest {
     const request = new TranslationRequest();
-    void this.run(request, config, source);
+    void this.run(request, config, source, options.deadlineMs ?? this.deadlineMs);
     return request;
   }
 
@@ -423,8 +423,9 @@ export class TranslationClient {
     request: TranslationRequest,
     config: TranslationConfig,
     source: string,
+    deadlineMs: number,
   ): Promise<void> {
-    request.armTimers(this.idleTimeoutMs, this.deadlineMs);
+    request.armTimers(this.idleTimeoutMs, deadlineMs);
     try {
       const headers: Record<string, string> = {
         "Content-Type": "application/json",
