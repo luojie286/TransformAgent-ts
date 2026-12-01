@@ -9,6 +9,8 @@ const language = document.querySelector<HTMLSelectElement>("#target-language")!;
 const save = document.querySelector<HTMLButtonElement>("#save-btn")!;
 const remove = document.querySelector<HTMLButtonElement>("#delete-btn")!;
 const status = document.querySelector<HTMLParagraphElement>("#status")!;
+const shortcutStatus = document.querySelector<HTMLParagraphElement>("#shortcut-status")!;
+const manageShortcut = document.querySelector<HTMLButtonElement>("#manage-shortcut")!;
 let hasKey = false;
 let settingsLoaded = false;
 
@@ -93,3 +95,26 @@ remove.addEventListener("click", async () => {
 });
 
 void initialize();
+
+async function refreshShortcut(): Promise<void> {
+  try {
+    const commands = await chrome.commands.getAll();
+    const action = commands.find(({ name }) => name === "_execute_action");
+    shortcutStatus.textContent = action?.shortcut || "当前未绑定快捷键。";
+  } catch {
+    shortcutStatus.textContent = "无法读取快捷键。";
+  }
+}
+
+manageShortcut.addEventListener("click", async () => {
+  const url = navigator.userAgent.includes("Edg/")
+    ? "edge://extensions/shortcuts"
+    : "chrome://extensions/shortcuts";
+  try {
+    await chrome.tabs.create({ url });
+  } catch {
+    shortcutStatus.textContent = `请在地址栏打开 ${url}。`;
+  }
+});
+window.addEventListener("focus", refreshShortcut);
+void refreshShortcut();
