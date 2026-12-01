@@ -10,11 +10,13 @@ import { performance } from "node:perf_hooks";
 import { join } from "node:path";
 import { app, clipboard, Menu, Notification, Tray, nativeImage, screen, type BrowserWindow, type Display } from "electron";
 import { OcrQueue } from "../ocr-worker/ocr-queue.js";
+import { inspectClipboardText } from "../core/clipboard-text.js";
 import { Shortcut } from "../core/hotkey.js";
 import { DEFAULT_HOTKEY } from "../core/hotkey.js";
 import type { Rect, ScreenFrame } from "../core/geometry.js";
 import { Settings } from "../core/settings.js";
 import { TranslationClient, type TranslationConfig, type TranslationRequest } from "../core/translation.js";
+import { MAX_SOURCE_LENGTH } from "../core/translation-limits.js";
 import { modelDirectory } from "../platform/app-paths.js";
 import { WindowsCredentialStore } from "../platform/credentials.js";
 import { WindowsEnvironment } from "../platform/environment.js";
@@ -27,7 +29,6 @@ import { iconPath } from "../ui/paths.js";
 import { TranslationWindow } from "../ui/translation-window.js";
 
 const SENTENCE_END = /[。！？!?]|\.(?=\s)/;
-const MAX_CLIPBOARD_LENGTH = 6000;
 
 export interface WorkflowDeps {
   settings?: Settings;
@@ -51,6 +52,7 @@ export class Workflow {
   private request: TranslationRequest | null = null;
   private requestId = 0;
   private source = "";
+  private sourceDeadlineMs: number | undefined;
   private ocrRunning = false;
   private pending: { requestId: number; image: Uint8Array } | null = null;
   private started = 0;
@@ -189,12 +191,14 @@ export class Workflow {
     }
     if (requestId !== this.requestId) return;
 
-    if (!text.trim()) {
+    const clipboardText = inspectClipboardText(text);
+    if (clipboardText.kind === "empty") {
       this.window.setStatus("剪贴板中没有可翻译的文字，请先复制文本。");
-    } else if (text.length > MAX_CLIPBOARD_LENGTH) {
-      this.window.setStatus(`剪贴板文字超过 ${MAX_CLIPBOARD_LENGTH} 字符，请分段翻译。`);
+    } else if (clipboardText.kind === "too-long") {
+      this.window.setStatus(`剪贴板文字超过 ${MAX_SOURCE_LENGTH} 字符，请分段翻译。`);
     } else {
-      this.translateSource(text);
+      this.window.setPreferredSize(clipboardText.size);
+      this.translateSource(text, clipboardText.deadlineMs);
     }
   }
 
@@ -240,8 +244,9 @@ export class Workflow {
     }
   }
 
-  private translateSource(text: string): void {
+  private translateSource(text: string, deadlineMs?: number): void {
     this.source = text;
+    this.sourceDeadlineMs = deadlineMs;
     this.window.setOriginal(text);
     this.translate();
   }
@@ -265,7 +270,7 @@ export class Workflow {
     this.window.clearTranslation();
     this.window.setStatus("正在翻译…");
     const requestId = this.requestId;
-    const request = this.client.start(config, this.source);
+    const request = this.client.start(config, this.source, { deadlineMs: this.sourceDeadlineMs });
     this.request = request;
     request.onDelta = (text) => this.onDelta(requestId, text);
     request.onSucceeded = () => this.onTranslated(requestId);
@@ -315,6 +320,7 @@ export class Workflow {
   dismiss(): void {
     this.requestId += 1;
     this.source = "";
+    this.sourceDeadlineMs = undefined;
     this.pending = null;
     this.cancelTranslation();
     this.window.hide();

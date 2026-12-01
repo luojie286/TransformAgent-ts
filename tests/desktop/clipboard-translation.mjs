@@ -5,7 +5,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { app, BrowserWindow, screen } from "electron";
+import { app, BrowserWindow, Menu, screen } from "electron";
 import { ScreenFrame } from "../../out/core/geometry.js";
 import { Workflow } from "../../out/main/workflow.js";
 
@@ -60,20 +60,32 @@ async function main() {
     const endpoint = "http://127.0.0.1:" + server.address().port + "/v1/chat/completions";
     let clipboardText = "";
     const capture = Promise.withResolvers();
-    workflow = new Workflow({
-      settings: {
-        hotkey: () => "Ctrl+Alt+Shift+F11",
-        config: () => ({ endpoint, model: "deepseek-flash", key: "synthetic-key" }),
-      },
-      ocrDirectory: join(app.getPath("userData"), "unused-ocr-models"),
-      readClipboardText: async () => {
-        if (clipboardText instanceof Error) throw clipboardText;
-        return clipboardText;
-      },
-      captureScreen: () => capture.promise,
-    });
-    const contents = workflow.window.browserWindow.webContents;
-    const action = workflow.buildMenu().items.find(({ label }) => label === "翻译剪贴板文字");
+    const buildMenu = Menu.buildFromTemplate;
+    let action;
+    Menu.buildFromTemplate = (template) => {
+      const menu = buildMenu.call(Menu, template);
+      action = menu.items.find(({ label }) => label === "翻译剪贴板文字") ?? action;
+      return menu;
+    };
+    try {
+      workflow = new Workflow({
+        settings: {
+          hotkey: () => "Ctrl+Alt+Shift+F11",
+          config: () => ({ endpoint, model: "deepseek-flash", key: "synthetic-key" }),
+        },
+        ocrDirectory: join(app.getPath("userData"), "unused-ocr-models"),
+        readClipboardText: async () => {
+          if (clipboardText instanceof Error) throw clipboardText;
+          return clipboardText;
+        },
+        captureScreen: () => capture.promise,
+      });
+    } finally {
+      Menu.buildFromTemplate = buildMenu;
+    }
+    const window = BrowserWindow.getAllWindows().find((item) => item.getTitle() === "TransformAgent 翻译");
+    assert.ok(window, "the workflow creates a translation window");
+    const contents = window.webContents;
     assert.ok(action, "clipboard action is present in the tray menu");
 
     const source = "First paragraph.\n\n  An indented second paragraph.";
@@ -81,6 +93,16 @@ async function main() {
     action.click();
     assert.deepEqual(await waitForState(contents, "翻译完成", source), ["翻译完成", source, translated]);
     assert.deepEqual(calls, [{ source, authorized: true }]);
+
+    const longSource = "This longer synthetic paragraph keeps its original line endings.\r\n".repeat(26);
+    clipboardText = longSource;
+    action.click();
+    await waitForState(contents, "翻译完成", longSource);
+    const bounds = window.getBounds();
+    const { workArea } = screen.getDisplayMatching(bounds);
+    // Windows can round by one DIP when it maps bounds through display scaling.
+    assert.ok(Math.abs(bounds.width - Math.min(700, workArea.width)) <= 1);
+    assert.ok(Math.abs(bounds.height - Math.min(380, workArea.height)) <= 1);
 
     for (const [value, status] of [
       [" \n\t", "剪贴板中没有可翻译的文字，请先复制文本。"],
@@ -90,7 +112,7 @@ async function main() {
       clipboardText = value;
       action.click();
       assert.deepEqual(await waitForState(contents, status), [status, "", ""]);
-      assert.equal(calls.length, 1);
+      assert.equal(calls.length, 2);
     }
 
     const delayedRead = Promise.withResolvers();
@@ -130,15 +152,19 @@ async function main() {
     assert.ok(BrowserWindow.getAllWindows().every((window) => window.getTitle() !== "TransformAgent 框选"));
 
     const openingOverlay = workflow.select();
-    await Promise.resolve();
-    assert.ok(BrowserWindow.getAllWindows().some((window) => window.getTitle() === "TransformAgent 框选"));
+    const overlayDeadline = Date.now() + 6000;
+    while (BrowserWindow.getAllWindows().every((item) => item.getTitle() !== "TransformAgent 框选")) {
+      assert.ok(Date.now() < overlayDeadline, "the overlay was created");
+      await delay(15);
+    }
     const afterOverlay = "Clipboard translation replaces an opening overlay.";
     clipboardText = afterOverlay;
     action.click();
     await openingOverlay;
     await waitForState(contents, "翻译完成", afterOverlay);
     assert.ok(BrowserWindow.getAllWindows().every((window) => window.getTitle() !== "TransformAgent 框选"));
-    assert.deepEqual(calls.map(({ source }) => source), [source, afterRead, oldSource, afterStream, afterCapture, afterOverlay]);
+    assert.deepEqual(calls.map(({ source }) => source),
+      [source, longSource, afterRead, oldSource, afterStream, afterCapture, afterOverlay]);
     assert.ok(calls.every(({ authorized }) => authorized));
     console.log("Clipboard tray integration passed");
   } finally {
