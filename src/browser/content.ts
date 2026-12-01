@@ -302,12 +302,16 @@
   chrome.runtime.onMessage.addListener((command: PageTranslationCommand, sender, respond) => {
     if (sender.id !== chrome.runtime.id || command.type !== "toggle-page") return;
     let status: PageTranslationStatus;
-    if (page) {
+    if (globalThis.transformAgentSelection?.close()) {
+      status = "off";
+    } else if (page) {
       page.stop();
       page = null;
       status = "off";
     } else if (!command.hasKey) {
       status = "needs-key";
+    } else if (globalThis.transformAgentSelection?.open(command.maxSourceLength)) {
+      status = "selection";
     } else {
       page = new PageTranslation(command.maxSourceLength);
       page.start();
@@ -316,6 +320,7 @@
     respond(status);
   });
   addEventListener("pagehide", () => {
+    globalThis.transformAgentSelection?.close();
     page?.stop();
     page = null;
   });

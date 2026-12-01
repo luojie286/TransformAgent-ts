@@ -33,7 +33,7 @@ chrome.action.onClicked.addListener(async (tab) => {
   try {
     const [frame] = await chrome.scripting.executeScript({
       target: { tabId },
-      files: ["browser/content.js"],
+      files: ["browser/selection.js", "browser/content.js"],
     });
     // The injected classic script gets its limit from the worker instead of
     // importing a second runtime copy of the constraint.
@@ -43,7 +43,7 @@ chrome.action.onClicked.addListener(async (tab) => {
     });
     if (status === "on") {
       await setAction(tabId, "译", "网页翻译已开启，点击恢复原文");
-    } else if (status === "off") {
+    } else if (status === "off" || status === "selection") {
       await setAction(tabId, "", "TransformAgent 网页翻译");
     } else if (status === "needs-key") {
       await chrome.runtime.openOptionsPage();

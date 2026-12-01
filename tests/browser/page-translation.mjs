@@ -6,6 +6,7 @@ import { chromium } from "playwright";
 
 const extension = fileURLToPath(new URL("../../dist/browser-extension", import.meta.url));
 const translated = "[data-transformagent-translation]";
+const selectedWord = "paragraph";
 const messages = {
   lead: "Read the original release notes.",
   failure: "This paragraph can be retried.",
@@ -21,7 +22,8 @@ const html = [
   '<main lang="en">',
   '<p id="lead">Read the original <a href="/notes">release notes</a>.<span style="display:none">Hidden text</span></p>',
   '<p id="chinese" lang="zh-CN">这段文字已经是简体中文。</p>',
-  '<form><p>Account preferences</p><input name="example"></form>',
+  '<form><p>Account preferences</p><input type="password" name="example"></form>',
+  '<div id="editable" contenteditable>Draft text in an editable area.</div>',
   '<p id="failure">' + messages.failure + "</p>",
   '<p id="whitespace">' + messages.whitespace + "</p>",
   '<div style="height:1800px"></div>',
@@ -68,7 +70,7 @@ try {
       hasAuthorization: request.headers()["authorization"] === "Bearer browser-fixture-key",
     });
     const attempt = calls.filter((item) => item.source === source).length;
-    if (source === messages.failure && attempt === 1) {
+    if ((source === messages.failure || source === selectedWord) && attempt === 1) {
       await route.fulfill({ status: 429 });
       return;
     }
@@ -201,6 +203,48 @@ try {
   await page.locator(translated).first().waitFor({ state: "detached", timeout: 12_000 });
   assert.equal(await page.locator("#lead").textContent(), messages.changed);
   assert.equal(await page.locator("#below").textContent(), messages.below);
+
+  const selectText = (selector, text) => page.locator(selector).evaluate((element, text) => {
+    if (element.isContentEditable) element.focus();
+    const node = element.firstChild;
+    const start = node.textContent.indexOf(text);
+    const range = new Range();
+    range.setStart(node, start);
+    range.setEnd(node, start + text.length);
+    const selection = window.getSelection();
+    selection.removeAllRanges();
+    selection.addRange(range);
+  }, text);
+  const selectionDialog = page.getByRole("dialog", { name: "划词翻译" });
+  const selectionStatus = selectionDialog.getByRole("status");
+  const beforeSelection = calls.length;
+  await selectText("#lead", selectedWord);
+  await toggle();
+  await waitForText(selectionDialog.locator(".original"), selectedWord);
+  await waitForText(selectionStatus, "翻译服务限流或额度不足，请稍后重试。");
+  await selectionDialog.getByRole("button", { name: "重试" }).click();
+  await waitForText(selectionStatus, resultFor(selectedWord));
+  assert.equal(await selectionStatus.locator("b").count(), 0);
+  assert.deepEqual(calls.slice(beforeSelection).map(({ source }) => source), [selectedWord, selectedWord]);
+  await page.keyboard.press("Escape");
+  await selectionDialog.waitFor({ state: "detached", timeout: 12_000 });
+
+  const beforeEditable = calls.length;
+  const field = page.locator('input[name="example"]');
+  await field.fill("synthetic password field");
+  await field.evaluate((input) => input.select());
+  await toggle();
+  await waitForText(selectionStatus, "输入框中的文字不能用划词翻译。");
+  await page.keyboard.press("Escape");
+  await selectionDialog.waitFor({ state: "detached", timeout: 12_000 });
+
+  await selectText("#editable", "Draft text");
+  await toggle();
+  await waitForText(selectionStatus, "输入框中的文字不能用划词翻译。");
+  await selectionDialog.getByRole("button", { name: "关闭" }).click();
+  await selectionDialog.waitFor({ state: "detached", timeout: 12_000 });
+  assert.equal(calls.length, beforeEditable);
+
   assert.ok(calls.every(({ method, model, hasAuthorization }) =>
     method === "POST" && model === "deepseek-flash" && hasAuthorization));
   console.log("Chromium extension integration passed");
