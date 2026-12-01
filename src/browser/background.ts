@@ -4,6 +4,8 @@ import { readApiKey, readBrowserSettings, StorageProtectionError, type BrowserTr
 import { MAX_SOURCE_LENGTH } from "./limits.js";
 
 const client = new TranslationClient({ deadlineMs: 25_000 });
+const MAX_JOBS_PER_TAB = 4;
+const jobsByTab = new Map<number, number>();
 
 function settingsError(error: unknown): string {
   return error instanceof StorageProtectionError ? error.message : "无法读取翻译设置。";
@@ -72,6 +74,7 @@ chrome.runtime.onConnect.addListener((port) => {
     return;
   }
 
+  const tabId = sender.tab.id;
   const pending = new Map<number, { request?: TranslationRequest }>();
   function reply(result: PageTranslationResult): void {
     try {
@@ -81,19 +84,26 @@ chrome.runtime.onConnect.addListener((port) => {
     }
   }
 
-  function cancel(id: number): void {
+  function removePending(id: number): { request?: TranslationRequest } | undefined {
     const job = pending.get(id);
+    if (!job) return;
     pending.delete(id);
-    job?.request?.cancel();
+    const remaining = (jobsByTab.get(tabId) ?? 1) - 1;
+    if (remaining > 0) jobsByTab.set(tabId, remaining);
+    else jobsByTab.delete(tabId);
+    return job;
+  }
+
+  function cancel(id: number): void {
+    removePending(id)?.request?.cancel();
   }
 
   function finish(result: PageTranslationResult): void {
-    if (pending.delete(result.id)) reply(result);
+    if (removePending(result.id)) reply(result);
   }
 
   port.onDisconnect.addListener(() => {
-    for (const job of pending.values()) job.request?.cancel();
-    pending.clear();
+    for (const id of pending.keys()) cancel(id);
   });
 
   port.onMessage.addListener(async (message: unknown) => {
@@ -120,13 +130,15 @@ chrome.runtime.onConnect.addListener((port) => {
       reply({ id: job.id, error: "目标语种无效，请重新开启翻译。" });
       return;
     }
-    if (pending.size >= 4) {
+    const tabJobCount = jobsByTab.get(tabId) ?? 0;
+    if (tabJobCount >= MAX_JOBS_PER_TAB) {
       reply({ id: job.id, error: "翻译任务较多，请重试。" });
       return;
     }
 
     const active: { request?: TranslationRequest } = {};
     pending.set(job.id, active);
+    jobsByTab.set(tabId, tabJobCount + 1);
     let key: string;
     try {
       key = await readApiKey();
