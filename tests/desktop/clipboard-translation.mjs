@@ -59,6 +59,8 @@ async function main() {
     await once(server, "listening");
     const endpoint = "http://127.0.0.1:" + server.address().port + "/v1/chat/completions";
     let clipboardText = "";
+    const writes = [];
+    let write = async (text) => { writes.push(text); };
     const capture = Promise.withResolvers();
     const buildMenu = Menu.buildFromTemplate;
     let action;
@@ -78,6 +80,7 @@ async function main() {
           if (clipboardText instanceof Error) throw clipboardText;
           return clipboardText;
         },
+        writeClipboardText: (text) => write(text),
         captureScreen: () => capture.promise,
       });
     } finally {
@@ -86,6 +89,13 @@ async function main() {
     const window = BrowserWindow.getAllWindows().find((item) => item.getTitle() === "TransformAgent 翻译");
     assert.ok(window, "the workflow creates a translation window");
     const contents = window.webContents;
+    const copy = (id) => contents.executeJavaScript(`document.getElementById(${JSON.stringify(id)}).click()`);
+    const copyButtons = () => contents.executeJavaScript(`
+      ["copy-translation", "copy-bilingual"].map((id) => {
+        const button = document.getElementById(id);
+        return { hidden: button.hidden, disabled: button.disabled };
+      })
+    `);
     assert.ok(action, "clipboard action is present in the tray menu");
 
     const source = "First paragraph.\n\n  An indented second paragraph.";
@@ -94,10 +104,38 @@ async function main() {
     assert.deepEqual(await waitForState(contents, "翻译完成", source), ["翻译完成", source, translated]);
     assert.deepEqual(calls, [{ source, authorized: true }]);
 
+    await copy("copy-translation");
+    await waitForState(contents, "译文已复制。", source);
+    await copy("copy-bilingual");
+    await waitForState(contents, "双语文本已复制。", source);
+    assert.deepEqual(writes, [translated, source + "\n\n" + translated]);
+    write = async () => { throw new Error("Synthetic clipboard write failure"); };
+    await copy("copy-translation");
+    await waitForState(contents, "复制失败，请重试。", source);
+    assert.equal(writes.length, 2);
+
+    const delayedCopy = Promise.withResolvers();
+    write = async (text) => {
+      await delayedCopy.promise;
+      writes.push(text);
+    };
+    await copy("copy-translation");
+    await waitForState(contents, "正在复制…", source);
+    assert.ok((await copyButtons()).every(({ hidden, disabled }) => !hidden && disabled));
+
     const longSource = "This longer synthetic paragraph keeps its original line endings.\r\n".repeat(26);
     clipboardText = longSource;
     action.click();
     await waitForState(contents, "翻译完成", longSource);
+    assert.ok((await copyButtons()).every(({ hidden, disabled }) => !hidden && disabled));
+    delayedCopy.resolve();
+    const copyDeadline = Date.now() + 6000;
+    while ((await copyButtons()).some(({ disabled }) => disabled)) {
+      assert.ok(Date.now() < copyDeadline, "new result can be copied when the earlier write settles");
+      await delay(25);
+    }
+    assert.deepEqual(await waitForState(contents, "翻译完成", longSource), ["翻译完成", longSource, translated]);
+    assert.deepEqual(writes, [translated, source + "\n\n" + translated, translated]);
     const bounds = window.getBounds();
     const { workArea } = screen.getDisplayMatching(bounds);
     // Windows can round by one DIP when it maps bounds through display scaling.
@@ -133,6 +171,7 @@ async function main() {
       assert.ok(Date.now() < partialDeadline, "the older request started streaming");
       await delay(25);
     }
+    assert.ok((await copyButtons()).every(({ hidden }) => hidden));
     const afterStream = "The replacement request wins after a partial translation.";
     clipboardText = afterStream;
     action.click();
