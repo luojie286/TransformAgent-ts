@@ -136,6 +136,7 @@ try {
   await options.getByLabel("目标语种").selectOption("ko");
   await options.locator("#save-btn").click();
   await waitForText(options.locator("#status"), "已保存目标语种。请配置 DeepSeek API 密钥。");
+  assert.equal(await options.locator("#status.is-ok").count(), 0);
   await options.getByLabel("目标语种").selectOption("zh-CN");
   await options.locator("#api-key").fill("browser-fixture-key");
   await options.locator("#save-btn").click();
@@ -462,8 +463,8 @@ try {
   assert.deepEqual(calls.slice(beforeUntagged).map(({ source }) => source), [spanish]);
 
   for (const [target, source, already] of [
-    ["ja", "An English paragraph mentions あ and 字 as examples in this sentence.", "この文章はすでに日本語で書かれています。"],
-    ["ko", "The character 한 appears once in this otherwise English sentence.", "이 문장은 이미 한국어로 작성되어 있습니다."],
+    ["ja", "An English paragraph mentions あ and 字 as examples in this sentence.", "React コンポーネントの useState hook の使い方"],
+    ["ko", "The character 한 appears once in this otherwise English sentence.", "React 컴포넌트에서 useState hook 사용법"],
   ]) {
     await saveLanguage(target);
     await replaceParagraphs([{ id: "mixed", text: source, lang: target }, { id: "already", text: already, lang: target }]);
@@ -479,8 +480,11 @@ try {
     { id: "simplified", text: "这一段文字使用简体中文。", lang: "zh-Hans" },
     { id: "traditional", text: "這一段文字使用繁體中文。", lang: "zh-Hant" },
     { id: "untagged-han", text: "这段汉字正文没有标注语种。" },
+    { id: "untagged-ja-news", text: "日本銀行が金融政策決定会合で利上げを決定" },
+    { id: "untagged-ja-title", text: "東京都知事選挙の結果発表" },
   ];
-  for (const [target, wantedIds] of [["zh-CN", ["traditional"]], ["zh-TW", ["simplified", "untagged-han"]]]) {
+  for (const [target, chineseIds] of [["zh-CN", ["traditional"]], ["zh-TW", ["simplified", "untagged-han"]]]) {
+    const wantedIds = [...chineseIds, "untagged-ja-news", "untagged-ja-title"];
     await saveLanguage(target);
     await replaceParagraphs(chineseParagraphs);
     const beforeChinese = calls.length;

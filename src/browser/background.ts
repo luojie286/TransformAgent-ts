@@ -1,5 +1,6 @@
 import { DEFAULT_MODEL, DEEPSEEK_ENDPOINT, TranslationClient, type TranslationRequest } from "../core/translation.js";
 import { isTranslationTarget } from "../core/translation-targets.js";
+import { decideParagraphTranslation } from "../core/paragraph-language.js";
 import { readApiKey, readBrowserSettings, StorageProtectionError, type BrowserTranslationSettings } from "./api-key.js";
 import { MAX_SOURCE_LENGTH } from "./limits.js";
 
@@ -149,10 +150,13 @@ chrome.runtime.onConnect.addListener((port) => {
     const active: { request?: TranslationRequest } = {};
     pending.set(job.id, active);
     jobsByTab.set(tabId, tabJobCount + 1);
-    if (job.targetLanguage === "en" && job.detectEnglish === true) {
-      const detected = await isEnglish(job.text);
+    // Page jobs provide DOM language metadata. Explicit selections request
+    // a translation even when the source already matches the target.
+    if (typeof job.sourceLanguage === "string") {
+      const decision = decideParagraphTranslation(job.text, job.sourceLanguage, job.targetLanguage);
+      const skipped = decision === "skip" || (decision === "detect-english" && await isEnglish(job.text));
       if (pending.get(job.id) !== active) return;
-      if (detected) {
+      if (skipped) {
         finish({ id: job.id, skipped: true });
         return;
       }

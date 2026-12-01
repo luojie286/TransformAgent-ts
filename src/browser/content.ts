@@ -14,18 +14,14 @@
   ].join(",");
   const EXCLUDED_BLOCKS = `${EXCLUDED},a`;
   const MAX_CONCURRENT = 2;
-  const LATIN = /\p{Script=Latin}/u;
-  const KANA = /[\p{Script=Hiragana}\p{Script=Katakana}]/u;
-  const HANGUL = /\p{Script=Hangul}/u;
-  const HAN = /\p{Script=Han}/u;
-  type ParagraphDecision = "skip" | "translate" | "detect-english";
+  const LETTER = /\p{L}/u;
 
   interface Paragraph {
     source: string;
     nearby: boolean;
     pending: number | null;
     output: HTMLSpanElement | null;
-    detectEnglish: boolean;
+    sourceLanguage: string;
     skipped: boolean;
   }
 
@@ -52,47 +48,8 @@
     return parts.join("").replace(/\s+/g, " ").trim();
   }
 
-  function translationDecision(source: string, element: HTMLElement, target: BrowserTranslationTarget): ParagraphDecision {
-    if (source.length < 2) return "skip";
-    const letters = source.match(/\p{L}/gu);
-    if (!letters) return "skip";
-
-    // Use local language metadata and script evidence together so a page's
-    // language tag doesn't discard foreign-language quotes in its body.
-    const tag = (element.closest("[lang]")?.getAttribute("lang") ?? "").trim().toLowerCase();
-    const language = tag.split("-")[0];
-    let latin = 0;
-    let kana = 0;
-    let hangul = 0;
-    let han = 0;
-    for (const letter of letters) {
-      if (LATIN.test(letter)) latin++;
-      else if (KANA.test(letter)) kana++;
-      else if (HANGUL.test(letter)) hangul++;
-      else if (HAN.test(letter)) han++;
-    }
-    const majority = (count: number) => count * 2 > letters.length;
-    const japanese = majority(kana) || (majority(kana + han) && (
-      language === "ja" || (language !== "zh" && kana >= 2 && kana * 4 >= letters.length)
-    ));
-    const korean = majority(hangul);
-    const chinese = majority(han) && !japanese && !korean && language !== "ko";
-    const traditional = /^zh-(?:hant|tw|hk|mo)(?:-|$)/.test(tag);
-
-    switch (target) {
-      case "zh-CN":
-        return chinese && !traditional ? "skip" : "translate";
-      case "zh-TW":
-        return chinese && traditional ? "skip" : "translate";
-      case "ja":
-        return japanese ? "skip" : "translate";
-      case "ko":
-        return korean ? "skip" : "translate";
-      case "en":
-        if (!majority(latin)) return "translate";
-        if (language === "en") return "skip";
-        return !language || language === "und" ? "detect-english" : "translate";
-    }
+  function languageOf(element: HTMLElement): string {
+    return (element.closest("[lang]")?.getAttribute("lang") ?? "").trim().slice(0, 64).toLowerCase();
   }
 
   function contentRoots(): Element[] {
@@ -222,21 +179,20 @@
       if (!this.inScope(element)) return;
       const previous = this.paragraphs.get(element);
       const source = readSource(element);
-      const decision = source.length > this.maxSourceLength ? "skip" : translationDecision(source, element, this.targetLanguage);
-      if (decision === "skip") {
+      if (source.length < 2 || source.length > this.maxSourceLength || !LETTER.test(source)) {
         if (previous) this.remove(element, previous);
         return;
       }
 
-      const detectEnglish = decision === "detect-english";
-      if (previous?.source === source && previous.detectEnglish === detectEnglish) {
+      const sourceLanguage = languageOf(element);
+      if (previous?.source === source && previous.sourceLanguage === sourceLanguage) {
         if (previous.output && previous.output.parentNode !== element) element.append(previous.output);
         return;
       }
 
       // Recycled SPA nodes can still have a request for their old text.
       if (previous) this.remove(element, previous);
-      this.paragraphs.set(element, { source, nearby: false, pending: null, output: null, detectEnglish, skipped: false });
+      this.paragraphs.set(element, { source, sourceLanguage, nearby: false, pending: null, output: null, skipped: false });
       this.intersection.observe(element);
     }
 
@@ -278,7 +234,7 @@
         if (this.requests.size >= MAX_CONCURRENT) return;
         if (!paragraph.nearby || paragraph.pending !== null || paragraph.output || paragraph.skipped ||
             !this.inScope(element) || !element.getClientRects().length || getComputedStyle(element).visibility !== "visible") continue;
-        if (readSource(element) !== paragraph.source) {
+        if (readSource(element) !== paragraph.source || languageOf(element) !== paragraph.sourceLanguage) {
           this.scheduleScan(element);
           continue;
         }
@@ -288,7 +244,7 @@
         this.requests.set(id, element);
         if (!this.send({
           type: "translate", id, text: paragraph.source,
-          targetLanguage: this.targetLanguage, detectEnglish: paragraph.detectEnglish,
+          targetLanguage: this.targetLanguage, sourceLanguage: paragraph.sourceLanguage,
         })) {
           this.receive({ id, error: "无法连接扩展服务。" }, false);
         }
@@ -302,7 +258,7 @@
       const paragraph = this.paragraphs.get(element);
       if (paragraph?.pending !== result.id) return;
       paragraph.pending = null;
-      if (this.inScope(element) && readSource(element) === paragraph.source) {
+      if (this.inScope(element) && readSource(element) === paragraph.source && languageOf(element) === paragraph.sourceLanguage) {
         if ("skipped" in result) paragraph.skipped = true;
         else this.showResult(element, paragraph, result);
       } else {

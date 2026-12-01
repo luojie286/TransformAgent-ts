@@ -157,7 +157,8 @@ export function requestPayload(
     let instruction = direction;
     if (endpoint !== null && DEEPSEEK_ENDPOINTS.has(endpoint) && knownTerms.size > 0) {
       const terms = JSON.stringify([...knownTerms.values()]);
-      instruction += ` Copy each of these technical terms verbatim into the translation: ${terms}.`;
+      const result = targetLanguage === DEFAULT_TRANSLATION_TARGET ? "Chinese translation" : "translation";
+      instruction += ` Copy each of these technical terms verbatim into the ${result}: ${terms}.`;
     }
     payload["messages"] = [
       { role: "system", content: instruction },

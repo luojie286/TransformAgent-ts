@@ -20,7 +20,7 @@ type PageTranslationJob =
     id: number;
     text: string;
     targetLanguage: BrowserTranslationTarget;
-    detectEnglish?: boolean;
+    sourceLanguage?: string;
   }
   | { type: "cancel"; id: number };
 

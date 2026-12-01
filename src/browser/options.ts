@@ -68,7 +68,8 @@ form.addEventListener("submit", async (event) => {
     if (key) hasKey = true;
     input.value = "";
     const message = key ? "已保存 API 密钥。" : "已保存翻译设置。";
-    setStatus(hasKey ? message : "已保存目标语种。请配置 DeepSeek API 密钥。", "ok");
+    if (hasKey) setStatus(message, "ok");
+    else setStatus("已保存目标语种。请配置 DeepSeek API 密钥。");
   } catch {
     setStatus("保存失败，请重新打开此页后重试。", "err");
   } finally {
