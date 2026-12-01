@@ -286,6 +286,7 @@
         retry.addEventListener("click", (event) => {
           event.preventDefault();
           event.stopPropagation();
+          if (!event.isTrusted || paragraph.output !== output) return;
           output.remove();
           paragraph.output = null;
           this.translateNearby();

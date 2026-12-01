@@ -3,10 +3,14 @@ import { once } from "node:events";
 import { createServer } from "node:http";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
+import { selectionPanel } from "./selection-panel.mjs";
 
 const extension = fileURLToPath(new URL("../../dist/browser-extension", import.meta.url));
 const translated = "[data-transformagent-translation]";
 const selectedWord = "paragraph";
+const inputTypes = ["text", "password", "email", "number", "date"];
+const editableMessage = "输入框中的文字不能用划词翻译。";
+const capacityPrefix = "Capacity fixture paragraph ";
 const messages = {
   lead: "Read the original release notes.",
   failure: "This paragraph can be retried.",
@@ -22,8 +26,10 @@ const html = [
   '<main lang="en">',
   '<p id="lead">Read the original <a href="/notes">release notes</a>.<span style="display:none">Hidden text</span></p>',
   '<p id="chinese" lang="zh-CN">这段文字已经是简体中文。</p>',
-  '<form><p>Account preferences</p><input type="password" name="example"></form>',
+  '<form><p id="form-help">Account preferences</p>' +
+    inputTypes.map((type) => '<input id="field-' + type + '" type="' + type + '">').join("") + "</form>",
   '<div id="editable" contenteditable>Draft text in an editable area.</div>',
+  '<div id="role-editor" role="textbox" tabindex="0">Text in an ARIA editor.</div>',
   '<p id="failure">' + messages.failure + "</p>",
   '<p id="whitespace">' + messages.whitespace + "</p>",
   '<div style="height:1800px"></div>',
@@ -40,7 +46,21 @@ async function waitForText(locator, text) {
   assert.equal(await locator.textContent(), text);
 }
 
+const selectText = (page, selector, text) => page.locator(selector).evaluate((element, value) => {
+  if (element.isContentEditable || element.getAttribute("role") === "textbox") element.focus();
+  else document.activeElement?.blur();
+  const node = element.firstChild;
+  const start = node.textContent.indexOf(value);
+  const range = new Range();
+  range.setStart(node, start);
+  range.setEnd(node, start + value.length);
+  const selection = window.getSelection();
+  selection.removeAllRanges();
+  selection.addRange(range);
+}, text);
+
 let context;
+const capacityRequests = Promise.withResolvers();
 try {
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
@@ -62,6 +82,11 @@ try {
     const request = route.request();
     const body = request.postDataJSON();
     const source = body.messages.find(({ role }) => role === "user").content;
+    if (source.startsWith(capacityPrefix)) {
+      await capacityRequests.promise;
+      await route.abort().catch(() => {});
+      return;
+    }
     calls.push({
       source,
       model: body.model,
@@ -199,56 +224,140 @@ try {
   await page.evaluate(() => document.body.append(document.querySelector("#below")));
   await translationAt("below").waitFor({ state: "detached", timeout: 12_000 });
 
+  await selectText(page, "#lead", selectedWord);
   await toggle();
   await page.locator(translated).first().waitFor({ state: "detached", timeout: 12_000 });
+  assert.equal(await page.locator("[data-transformagent-selection]").count(), 0);
   assert.equal(await page.locator("#lead").textContent(), messages.changed);
   assert.equal(await page.locator("#below").textContent(), messages.below);
 
-  const selectText = (selector, text) => page.locator(selector).evaluate((element, text) => {
-    if (element.isContentEditable) element.focus();
-    const node = element.firstChild;
-    const start = node.textContent.indexOf(text);
-    const range = new Range();
-    range.setStart(node, start);
-    range.setEnd(node, start + text.length);
-    const selection = window.getSelection();
-    selection.removeAllRanges();
-    selection.addRange(range);
-  }, text);
-  const selectionDialog = page.getByRole("dialog", { name: "划词翻译" });
-  const selectionStatus = selectionDialog.getByRole("status");
+  // Hold the mock provider's responses while five separate client ports
+  // ask for a slot from the same tab. The extra job must be rejected.
+  const capacityError = await worker.evaluate(async ({ tabId, prefix }) => {
+    const [result] = await chrome.scripting.executeScript({
+      target: { tabId },
+      args: [prefix],
+      func: async (prefix) => {
+        const ports = Array.from({ length: 5 }, () => chrome.runtime.connect({ name: "page-translation" }));
+        try {
+          return await new Promise((resolve) => {
+            const timeout = setTimeout(() => resolve(null), 3000);
+            for (const [index, port] of ports.entries()) {
+              port.onMessage.addListener(({ error }) => {
+                clearTimeout(timeout);
+                resolve(error);
+              });
+              port.postMessage({ type: "translate", id: 0, text: prefix + index });
+            }
+          });
+        } finally {
+          for (const port of ports) port.disconnect();
+        }
+      },
+    });
+    return result.result;
+  }, { tabId, prefix: capacityPrefix });
+  capacityRequests.resolve();
+  assert.equal(capacityError, "翻译任务较多，请重试。");
+
+  const panel = selectionPanel(page, worker, tabId);
   const beforeSelection = calls.length;
-  await selectText("#lead", selectedWord);
+  await selectText(page, "#lead", selectedWord);
   await toggle();
-  await waitForText(selectionDialog.locator(".original"), selectedWord);
-  await waitForText(selectionStatus, "翻译服务限流或额度不足，请稍后重试。");
-  await selectionDialog.getByRole("button", { name: "重试" }).click();
-  await waitForText(selectionStatus, resultFor(selectedWord));
-  assert.equal(await selectionStatus.locator("b").count(), 0);
+  const initial = await panel.waitForText("翻译服务限流或额度不足，请稍后重试。");
+  assert.equal(initial.title, "划词翻译");
+  assert.equal(initial.original, selectedWord);
+  assert.equal(await page.locator("[data-transformagent-selection]").evaluate((host) => host.shadowRoot), null);
+  await panel.click("retry");
+  const success = await panel.waitForText(resultFor(selectedWord));
+  assert.equal(success.hasHtml, false);
   assert.deepEqual(calls.slice(beforeSelection).map(({ source }) => source), [selectedWord, selectedWord]);
   await page.keyboard.press("Escape");
-  await selectionDialog.waitFor({ state: "detached", timeout: 12_000 });
+  await panel.waitForClosed();
 
   const beforeEditable = calls.length;
-  const field = page.locator('input[name="example"]');
-  await field.fill("synthetic password field");
-  await field.evaluate((input) => input.select());
-  await toggle();
-  await waitForText(selectionStatus, "输入框中的文字不能用划词翻译。");
-  await page.keyboard.press("Escape");
-  await selectionDialog.waitFor({ state: "detached", timeout: 12_000 });
+  async function expectEditableBlocked() {
+    await toggle();
+    assert.equal((await panel.waitForText(editableMessage)).original, "");
+    await page.keyboard.press("Escape");
+    await panel.waitForClosed();
+  }
 
-  await selectText("#editable", "Draft text");
+  for (const type of inputTypes) {
+    const field = page.locator("#field-" + type);
+    const value = { email: "fixture@example.com", number: "17", date: "2026-01-02" }[type] ?? "private fixture";
+    await field.fill(value);
+    await field.focus();
+    if (type === "text" || type === "password") await field.evaluate((input) => input.select());
+    await expectEditableBlocked();
+  }
+  for (const mode of ["open", "closed"]) {
+    await page.evaluate((mode) => {
+      const host = document.createElement("div");
+      const root = host.attachShadow({ mode });
+      const field = document.createElement("input");
+      field.value = "Private content in a component";
+      root.append(field);
+      document.body.append(host);
+      field.focus();
+      field.select();
+    }, mode);
+    await expectEditableBlocked();
+  }
+
+  await selectText(page, "#editable", "Draft text");
+  await expectEditableBlocked();
+  await selectText(page, "#role-editor", "Text in");
+  await expectEditableBlocked();
+  await page.evaluate(() => { document.designMode = "on"; });
+  await expectEditableBlocked();
+  await page.evaluate(() => { document.designMode = "off"; });
+
+  await page.evaluate(() => {
+    document.activeElement?.blur();
+    const range = new Range();
+    range.setStart(document.querySelector("#lead").firstChild, 0);
+    range.setEnd(document.querySelector("#editable").firstChild, 5);
+    window.getSelection().removeAllRanges();
+    window.getSelection().addRange(range);
+  });
+  await expectEditableBlocked();
+
+  const oversized = "x".repeat(6001);
+  await page.evaluate((text) => {
+    const long = document.createElement("p");
+    long.id = "long-selection";
+    long.textContent = text;
+    document.body.prepend(long);
+  }, oversized);
+  await selectText(page, "#long-selection", oversized);
   await toggle();
-  await waitForText(selectionStatus, "输入框中的文字不能用划词翻译。");
-  await selectionDialog.getByRole("button", { name: "关闭" }).click();
-  await selectionDialog.waitFor({ state: "detached", timeout: 12_000 });
+  await panel.waitForText("选区超过 6000 字符，请分段选择。");
+  await panel.click("close");
+  await panel.waitForClosed();
+  await page.locator("#long-selection").evaluate((element) => element.remove());
   assert.equal(calls.length, beforeEditable);
+
+  const formText = "Account preferences";
+  await selectText(page, "#form-help", formText);
+  await toggle();
+  assert.equal((await panel.waitForText(resultFor(formText))).original, formText);
+  await toggle();
+  await panel.waitForClosed();
+  assert.equal(await page.locator(translated).count(), 0);
+
+  await selectText(page, "#lead", " ");
+  await toggle();
+  await waitForText(translationAt("lead"), resultFor(messages.changed));
+  assert.equal(await page.locator("[data-transformagent-selection]").count(), 0);
+  await toggle();
+  await page.locator(translated).first().waitFor({ state: "detached", timeout: 12_000 });
 
   assert.ok(calls.every(({ method, model, hasAuthorization }) =>
     method === "POST" && model === "deepseek-flash" && hasAuthorization));
   console.log("Chromium extension integration passed");
 } finally {
+  capacityRequests.resolve();
   await context?.close();
   await new Promise((resolve) => server.close(resolve));
 }

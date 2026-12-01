@@ -1,7 +1,7 @@
 (() => {
   if (globalThis.transformAgentSelection) return;
 
-  const EDITABLE = "form,input,textarea,select,[contenteditable]:not([contenteditable='false'])";
+  const EDITABLE_CONTROL = "input,textarea,select,[role~='textbox']";
   const EDITABLE_MESSAGE = "输入框中的文字不能用划词翻译。";
   const GAP = 8;
 
@@ -41,33 +41,87 @@
     problem?: string;
   }
 
+  function shadowRootOf(element: Element): ShadowRoot | null {
+    return element instanceof HTMLElement ? chrome.dom.openOrClosedShadowRoot(element) : element.shadowRoot;
+  }
+
+  function focusedElement(): Element | null {
+    let element = document.activeElement;
+    while (element) {
+      const inside = shadowRootOf(element)?.activeElement;
+      if (!inside) break;
+      element = inside;
+    }
+    return element;
+  }
+
+  function isEditable(element: Element): boolean {
+    return element.matches(EDITABLE_CONTROL) || (element instanceof HTMLElement && element.isContentEditable);
+  }
+
+  function insideEditor(element: Element | null): boolean {
+    while (element) {
+      if (isEditable(element)) return true;
+      const tree = element.getRootNode();
+      element = element.parentElement ?? (tree instanceof ShadowRoot ? tree.host : null);
+    }
+    return false;
+  }
+
+  function includesEditor(range: Range): boolean {
+    const ancestor = range.commonAncestorContainer;
+    const root = ancestor instanceof Element ? ancestor : ancestor.parentElement ?? document.documentElement;
+    if (insideEditor(root)) return true;
+
+    // Composed ranges use the host as a boundary for components. Once a host
+    // intersects the selection, inspect its shadow tree for editable controls.
+    const pending = [{ element: root, checkIntersection: true }];
+    while (pending.length) {
+      const { element, checkIntersection } = pending.pop()!;
+      if (checkIntersection && !range.intersectsNode(element)) continue;
+      if (isEditable(element)) return true;
+      for (const child of element.children) pending.push({ element: child, checkIntersection });
+      const shadow = shadowRootOf(element);
+      if (shadow) {
+        for (const child of shadow.children) pending.push({ element: child, checkIntersection: false });
+      }
+    }
+    return false;
+  }
+
   function readSelection(maxLength: number): Snapshot | null {
-    const field = document.activeElement;
-    if ((field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement) &&
-        field.selectionStart !== null && field.selectionStart !== field.selectionEnd) {
-      return { text: "", anchor: () => field.getBoundingClientRect(), problem: EDITABLE_MESSAGE };
+    const focused = focusedElement();
+    const focusAnchor = () => (focused ?? document.documentElement).getBoundingClientRect();
+    if (document.designMode === "on" || insideEditor(focused)) {
+      return { text: "", anchor: focusAnchor, problem: EDITABLE_MESSAGE };
+    }
+    if (focused?.matches("iframe,frame")) {
+      return { text: "", anchor: focusAnchor, problem: "请在网页主文档中选择文字。" };
     }
 
     const selected = window.getSelection();
     if (!selected || selected.isCollapsed || selected.rangeCount === 0) return null;
-    const range = selected.getRangeAt(0).cloneRange();
+    const text = selected.toString().trim();
+    if (!text) return null;
+
+    const boundaries = selected.getComposedRanges();
+    if (selected.rangeCount !== 1 || boundaries.length !== 1) {
+      return { text: "", anchor: focusAnchor, problem: "请一次选择一段文字。" };
+    }
+    const [boundary] = boundaries;
+    const range = document.createRange();
+    range.setStart(boundary.startContainer, boundary.startOffset);
+    range.setEnd(boundary.endContainer, boundary.endOffset);
     const anchor = () => {
       const rects = range.getClientRects();
       return rects[rects.length - 1] ?? range.getBoundingClientRect();
     };
-    const ancestor = range.commonAncestorContainer;
-    const container = ancestor instanceof Element ? ancestor : ancestor.parentElement;
-    if (container?.closest(EDITABLE) ||
-        Array.from(container?.querySelectorAll(EDITABLE) ?? []).some((node) => range.intersectsNode(node))) {
-      return { text: "", anchor, problem: EDITABLE_MESSAGE };
-    }
-
-    const text = selected.toString().trim();
-    if (!text || range.getClientRects().length === 0) {
-      return { text: "", anchor, problem: "选区没有可翻译的文字。" };
-    }
     if (text.length > maxLength) {
       return { text: "", anchor, problem: `选区超过 ${maxLength} 字符，请分段选择。` };
+    }
+    if (includesEditor(range)) return { text: "", anchor, problem: EDITABLE_MESSAGE };
+    if (range.collapsed || range.getClientRects().length === 0) {
+      return { text: "", anchor, problem: "无法定位选区，请重新选择文字。" };
     }
     return { text, anchor };
   }
@@ -92,7 +146,7 @@
     constructor(private readonly snapshot: Snapshot) {
       this.host.dataset.transformagentSelection = "";
       this.host.translate = false;
-      const shadow = this.host.attachShadow({ mode: "open" });
+      const shadow = this.host.attachShadow({ mode: "closed" });
       shadow.adoptedStyleSheets = [style];
       const dialog = document.createElement("section");
       dialog.setAttribute("role", "dialog");
@@ -122,7 +176,8 @@
       this.retry.className = "retry";
       this.retry.textContent = "重试";
       this.retry.hidden = true;
-      this.retry.addEventListener("click", () => {
+      this.retry.addEventListener("click", (event) => {
+        if (!event.isTrusted || this.retry.hidden || this.port) return;
         close.focus({ preventScroll: true });
         this.translate();
       });
@@ -188,6 +243,7 @@
     }
 
     private translate(): void {
+      this.disconnect();
       this.show("正在翻译……");
       try {
         const port = chrome.runtime.connect({ name: "page-translation" });
@@ -217,6 +273,7 @@
     open(maxLength) {
       const snapshot = readSelection(maxLength);
       if (!snapshot) return false;
+      closePanel();
       panel = new SelectionPanel(snapshot);
       return true;
     },
