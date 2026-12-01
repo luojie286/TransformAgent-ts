@@ -14,6 +14,12 @@ declare var transformAgentSelection: {
   close(): boolean;
 } | undefined;
 
+declare var transformAgentTranslationCache: {
+  key(target: BrowserTranslationTarget, source: string, sourceLanguage?: string): string;
+  get(key: string): string | undefined;
+  set(key: string, text: string): void;
+};
+
 type PageTranslationJob =
   | {
     type: "translate";
