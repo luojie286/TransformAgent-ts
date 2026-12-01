@@ -3,6 +3,8 @@ import { readApiKey, StorageProtectionError } from "./api-key.js";
 import { MAX_SOURCE_LENGTH } from "./limits.js";
 
 const client = new TranslationClient({ deadlineMs: 25_000 });
+const MAX_JOBS_PER_TAB = 4;
+const jobsByTab = new Map<number, number>();
 
 function settingsError(error: unknown): string {
   return error instanceof StorageProtectionError ? error.message : "无法读取翻译设置。";
@@ -33,7 +35,7 @@ chrome.action.onClicked.addListener(async (tab) => {
   try {
     const [frame] = await chrome.scripting.executeScript({
       target: { tabId },
-      files: ["browser/content.js"],
+      files: ["browser/selection.js", "browser/content.js"],
     });
     // The injected classic script gets its limit from the worker instead of
     // importing a second runtime copy of the constraint.
@@ -43,7 +45,7 @@ chrome.action.onClicked.addListener(async (tab) => {
     });
     if (status === "on") {
       await setAction(tabId, "译", "网页翻译已开启，点击恢复原文");
-    } else if (status === "off") {
+    } else if (status === "off" || status === "selection") {
       await setAction(tabId, "", "TransformAgent 网页翻译");
     } else if (status === "needs-key") {
       await chrome.runtime.openOptionsPage();
@@ -66,6 +68,7 @@ chrome.runtime.onConnect.addListener((port) => {
     return;
   }
 
+  const tabId = sender.tab.id;
   const pending = new Map<number, { request?: TranslationRequest }>();
   function reply(result: PageTranslationResult): void {
     try {
@@ -75,19 +78,26 @@ chrome.runtime.onConnect.addListener((port) => {
     }
   }
 
-  function cancel(id: number): void {
+  function removePending(id: number): { request?: TranslationRequest } | undefined {
     const job = pending.get(id);
+    if (!job) return;
     pending.delete(id);
-    job?.request?.cancel();
+    const remaining = (jobsByTab.get(tabId) ?? 1) - 1;
+    if (remaining > 0) jobsByTab.set(tabId, remaining);
+    else jobsByTab.delete(tabId);
+    return job;
+  }
+
+  function cancel(id: number): void {
+    removePending(id)?.request?.cancel();
   }
 
   function finish(result: PageTranslationResult): void {
-    if (pending.delete(result.id)) reply(result);
+    if (removePending(result.id)) reply(result);
   }
 
   port.onDisconnect.addListener(() => {
-    for (const job of pending.values()) job.request?.cancel();
-    pending.clear();
+    for (const id of pending.keys()) cancel(id);
   });
 
   port.onMessage.addListener(async (message: unknown) => {
@@ -110,13 +120,15 @@ chrome.runtime.onConnect.addListener((port) => {
       reply({ id: job.id, error: "段落无效或超出长度限制，请重试。" });
       return;
     }
-    if (pending.size >= 4) {
+    const tabJobCount = jobsByTab.get(tabId) ?? 0;
+    if (tabJobCount >= MAX_JOBS_PER_TAB) {
       reply({ id: job.id, error: "翻译任务较多，请重试。" });
       return;
     }
 
     const active: { request?: TranslationRequest } = {};
     pending.set(job.id, active);
+    jobsByTab.set(tabId, tabJobCount + 1);
     let key: string;
     try {
       key = await readApiKey();
