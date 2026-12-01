@@ -4,6 +4,7 @@
   const EDITABLE_CONTROL = "input,textarea,select,[role~='textbox']";
   const EDITABLE_MESSAGE = "输入框中的文字不能用划词翻译。";
   const GAP = 8;
+  const cache = globalThis.transformAgentTranslationCache;
 
   const style = new CSSStyleSheet();
   style.replaceSync(`
@@ -141,12 +142,14 @@
     private readonly output = document.createElement("p");
     private readonly retry = document.createElement("button");
     private readonly previousFocus = document.activeElement;
+    private readonly cacheKey: string;
     private port: chrome.runtime.Port | null = null;
 
     constructor(
       private readonly snapshot: Snapshot,
       private readonly targetLanguage: BrowserTranslationTarget,
     ) {
+      this.cacheKey = cache.key(targetLanguage, snapshot.text);
       this.host.dataset.transformagentSelection = "";
       this.host.translate = false;
       const shadow = this.host.attachShadow({ mode: "closed" });
@@ -248,6 +251,11 @@
 
     private translate(): void {
       this.disconnect();
+      const cached = cache.get(this.cacheKey);
+      if (cached !== undefined) {
+        this.show(cached, false, this.targetLanguage);
+        return;
+      }
       this.show("正在翻译……");
       try {
         const port = chrome.runtime.connect({ name: "page-translation" });
@@ -255,9 +263,14 @@
         port.onMessage.addListener((result: PageTranslationResult) => {
           if (this.port !== port || result.id !== 0) return;
           this.disconnect();
-          if ("translation" in result) this.show(result.translation, false, this.targetLanguage);
-          else if ("error" in result) this.show(result.error, true);
-          else this.show("所选文字已是目标语种。");
+          if ("translation" in result) {
+            cache.set(this.cacheKey, result.translation);
+            this.show(result.translation, false, this.targetLanguage);
+          } else if ("error" in result) {
+            this.show(result.error, true);
+          } else {
+            this.show("所选文字已是目标语种。");
+          }
         });
         port.onDisconnect.addListener(() => {
           void chrome.runtime.lastError;

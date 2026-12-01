@@ -15,6 +15,7 @@
   const EXCLUDED_BLOCKS = `${EXCLUDED},a`;
   const MAX_CONCURRENT = 2;
   const LETTER = /\p{L}/u;
+  const cache = globalThis.transformAgentTranslationCache;
 
   interface Paragraph {
     source: string;
@@ -23,6 +24,12 @@
     output: HTMLSpanElement | null;
     sourceLanguage: string;
     skipped: boolean;
+  }
+
+  interface ParagraphRequest {
+    id: number;
+    cacheKey: string;
+    elements: Set<HTMLElement>;
   }
 
   function readSource(element: HTMLElement): string {
@@ -62,7 +69,7 @@
 
   class PageTranslation {
     private readonly paragraphs = new Map<HTMLElement, Paragraph>();
-    private readonly requests = new Map<number, HTMLElement>();
+    private readonly requests = new Map<number, ParagraphRequest>();
     private readonly outputs = new WeakSet<Node>();
     private readonly dirtyBlocks = new Set<HTMLElement>();
     private readonly dirtySubtrees = new Set<Element>();
@@ -199,9 +206,14 @@
     private remove(element: HTMLElement, paragraph: Paragraph): void {
       this.intersection.unobserve(element);
       paragraph.output?.remove();
-      if (paragraph.pending !== null) {
-        this.requests.delete(paragraph.pending);
-        this.send({ type: "cancel", id: paragraph.pending });
+      const request = paragraph.pending === null ? undefined : this.requests.get(paragraph.pending);
+      if (request) {
+        request.elements.delete(element);
+        // A recycled paragraph cannot cancel work still needed by its peers.
+        if (request.elements.size === 0) {
+          this.requests.delete(request.id);
+          this.send({ type: "cancel", id: request.id });
+        }
       }
       this.paragraphs.delete(element);
     }
@@ -231,17 +243,31 @@
 
     private translateNearby(): void {
       for (const [element, paragraph] of this.paragraphs) {
-        if (this.requests.size >= MAX_CONCURRENT) return;
-        if (!paragraph.nearby || paragraph.pending !== null || paragraph.output || paragraph.skipped ||
-            !this.inScope(element) || !element.getClientRects().length || getComputedStyle(element).visibility !== "visible") continue;
+        if (!paragraph.nearby || paragraph.pending !== null || paragraph.output || paragraph.skipped) continue;
+        const cacheKey = cache.key(this.targetLanguage, paragraph.source, paragraph.sourceLanguage);
+        const cached = cache.get(cacheKey);
+        // There are at most two active requests, so no second index is needed.
+        const existing = Array.from(this.requests.values()).find((request) => request.cacheKey === cacheKey);
+        if (cached === undefined && !existing && this.requests.size >= MAX_CONCURRENT) continue;
+        if (!this.inScope(element) || !element.getClientRects().length || getComputedStyle(element).visibility !== "visible") continue;
         if (readSource(element) !== paragraph.source || languageOf(element) !== paragraph.sourceLanguage) {
           this.scheduleScan(element);
           continue;
         }
 
+        if (cached !== undefined) {
+          this.showResult(element, paragraph, { translation: cached });
+          continue;
+        }
+        if (existing) {
+          existing.elements.add(element);
+          paragraph.pending = existing.id;
+          continue;
+        }
+
         const id = this.nextId++;
         paragraph.pending = id;
-        this.requests.set(id, element);
+        this.requests.set(id, { id, cacheKey, elements: new Set([element]) });
         if (!this.send({
           type: "translate", id, text: paragraph.source,
           targetLanguage: this.targetLanguage, sourceLanguage: paragraph.sourceLanguage,
@@ -252,17 +278,20 @@
     }
 
     private receive(result: PageTranslationResult, continueQueue = true): void {
-      const element = this.requests.get(result.id);
-      if (!element) return;
+      const request = this.requests.get(result.id);
+      if (!request) return;
       this.requests.delete(result.id);
-      const paragraph = this.paragraphs.get(element);
-      if (paragraph?.pending !== result.id) return;
-      paragraph.pending = null;
-      if (this.inScope(element) && readSource(element) === paragraph.source && languageOf(element) === paragraph.sourceLanguage) {
-        if ("skipped" in result) paragraph.skipped = true;
-        else this.showResult(element, paragraph, result);
-      } else {
-        this.scheduleScan(element);
+      if ("translation" in result) cache.set(request.cacheKey, result.translation);
+      for (const element of request.elements) {
+        const paragraph = this.paragraphs.get(element);
+        if (paragraph?.pending !== result.id) continue;
+        paragraph.pending = null;
+        if (this.inScope(element) && readSource(element) === paragraph.source && languageOf(element) === paragraph.sourceLanguage) {
+          if ("skipped" in result) paragraph.skipped = true;
+          else this.showResult(element, paragraph, result);
+        } else {
+          this.scheduleScan(element);
+        }
       }
       if (continueQueue) this.translateNearby();
     }

@@ -8,6 +8,7 @@ import { selectionPanel } from "./selection-panel.mjs";
 const extension = fileURLToPath(new URL("../../dist/browser-extension", import.meta.url));
 const translated = "[data-transformagent-translation]";
 const selectedWord = "paragraph";
+const sharedSource = "A delayed translation shared by two visible paragraphs.";
 const chineseSource = "这段文字已经是简体中文。";
 const inputTypes = ["text", "password", "email", "number", "date"];
 const editableMessage = "输入框中的文字不能用划词翻译。";
@@ -26,6 +27,7 @@ const html = [
   "<nav><p>Navigation tools</p></nav>",
   '<main lang="en">',
   '<p id="lead">Read the original <a href="/notes">release notes</a>.<span style="display:none">Hidden text</span></p>',
+  '<p id="lead-copy">' + messages.lead + "</p>",
   '<p id="chinese" lang="zh-CN">' + chineseSource + "</p>",
   '<form><p id="form-help">Account preferences</p>' +
     inputTypes.map((type) => '<input id="field-' + type + '" type="' + type + '">').join("") + "</form>",
@@ -62,6 +64,8 @@ const selectText = (page, selector, text) => page.locator(selector).evaluate((el
 
 let context;
 const capacityRequests = Promise.withResolvers();
+const sharedRequested = Promise.withResolvers();
+const sharedResponse = Promise.withResolvers();
 try {
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
@@ -99,6 +103,10 @@ try {
       hasAuthorization: request.headers()["authorization"] === "Bearer browser-fixture-key",
     });
     const attempt = calls.filter((item) => item.source === source).length;
+    if (source === sharedSource) {
+      sharedRequested.resolve();
+      await sharedResponse.promise;
+    }
     if ((source === messages.failure || source === selectedWord) && attempt === 1) {
       await route.fulfill({ status: 429 });
       return;
@@ -148,6 +156,8 @@ try {
   const translationAt = (id) => page.locator("#" + id + " > " + translated);
   const resultFor = (source) => "译文 <b>" + source + "</b>";
   await waitForText(translationAt("lead"), resultFor(messages.lead));
+  await waitForText(translationAt("lead-copy"), resultFor(messages.lead));
+  assert.equal(calls.filter(({ source }) => source === messages.lead).length, 1);
   assert.equal(await translationAt("lead").locator("b").count(), 0);
   assert.equal(await page.locator("#lead a").getAttribute("href"), "/notes");
 
@@ -282,6 +292,14 @@ try {
   const success = await panel.waitForText(resultFor(selectedWord));
   assert.equal(success.hasHtml, false);
   assert.deepEqual(calls.slice(beforeSelection).map(({ source }) => source), [selectedWord, selectedWord]);
+  await page.keyboard.press("Escape");
+  await panel.waitForClosed();
+
+  const beforeCachedSelection = calls.length;
+  await selectText(page, "#lead", selectedWord);
+  await toggle();
+  await panel.waitForText(resultFor(selectedWord));
+  assert.equal(calls.length, beforeCachedSelection);
   await page.keyboard.press("Escape");
   await panel.waitForClosed();
 
@@ -497,11 +515,70 @@ try {
       chineseParagraphs.filter(({ id }) => wantedIds.includes(id)).map(({ text }) => text).sort());
   }
 
+  await replaceParagraphs([{ id: "shared-first", text: sharedSource }, { id: "shared-second", text: sharedSource }]);
+  await toggle();
+  const sharedTimeout = setTimeout(() => sharedRequested.reject(new Error("The shared fixture was not requested")), 12_000);
+  try {
+    await sharedRequested.promise;
+  } finally {
+    clearTimeout(sharedTimeout);
+  }
+  const duringShared = "Another paragraph appears while the shared request is in flight.";
+  await page.evaluate((text) => {
+    document.querySelector("#shared-first").remove();
+    const marker = document.createElement("p");
+    marker.id = "shared-marker";
+    marker.textContent = text;
+    document.querySelector("main").append(marker);
+  }, duringShared);
+  await waitForText(translationAt("shared-marker"), resultFor(duringShared));
+  sharedResponse.resolve();
+  await waitForText(translationAt("shared-second"), resultFor(sharedSource));
+  assert.equal(calls.filter(({ source }) => source === sharedSource).length, 1);
+  await stopPageTranslation();
+  const beforeCachedPage = calls.length;
+  await toggle();
+  await waitForText(translationAt("shared-second"), resultFor(sharedSource));
+  await waitForText(translationAt("shared-marker"), resultFor(duringShared));
+  assert.equal(calls.length, beforeCachedPage);
+  await stopPageTranslation();
+
+  await saveLanguage("en");
+  const beforeReload = calls.length;
+  await page.reload();
+  await selectText(page, "#chinese", chineseSelection);
+  await toggle();
+  await panel.waitForText(resultFor(chineseSelection));
+  assert.deepEqual(calls.slice(beforeReload).map(({ target, source }) => [target, source]), [["English", chineseSelection]]);
+  await page.keyboard.press("Escape");
+  await panel.waitForClosed();
+
+  const limits = await worker.evaluate(async (tabId) => {
+    const [probe] = await chrome.scripting.executeScript({
+      target: { tabId },
+      func: () => {
+        const cache = globalThis.transformAgentTranslationCache;
+        for (let index = 0; index < 96; index++) cache.set("fixture-" + index, "small");
+        cache.get("fixture-0");
+        cache.set("new-entry", "small");
+        const lru = cache.get("fixture-1") === undefined && cache.get("fixture-0") === "small";
+        cache.set("large-first", "x".repeat(64_000));
+        cache.set("large-second", "y".repeat(64_000));
+        const unitBudget = cache.get("large-first") === undefined && cache.get("large-second")?.length === 64_000;
+        cache.set("oversized", "z".repeat(128_000));
+        return { lru, unitBudget, oversizedDropped: cache.get("oversized") === undefined };
+      },
+    });
+    return probe.result;
+  }, tabId);
+  assert.deepEqual(limits, { lru: true, unitBudget: true, oversizedDropped: true });
+
   assert.ok(calls.every(({ method, model, hasAuthorization }) =>
     method === "POST" && model === "deepseek-flash" && hasAuthorization));
   console.log("Chromium extension integration passed");
 } finally {
   capacityRequests.resolve();
+  sharedResponse.resolve();
   await context?.close();
   await new Promise((resolve) => server.close(resolve));
 }

@@ -47,7 +47,7 @@ chrome.action.onClicked.addListener(async (tab) => {
   try {
     const [frame] = await chrome.scripting.executeScript({
       target: { tabId },
-      files: ["browser/selection.js", "browser/content.js"],
+      files: ["browser/translation-cache.js", "browser/selection.js", "browser/content.js"],
     });
     // Fix the language for this page or selection so changing settings in
     // another tab cannot mix languages within an in-progress translation.
