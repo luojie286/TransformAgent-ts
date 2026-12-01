@@ -69,6 +69,95 @@ describe("mergeLines", () => {
       ]),
     ).toBe(`${first}\n${second}`);
   });
+
+  it.each([
+    "2. Install the new command palette and rebind shortcuts.",
+    '"Keep the toolbar visible while scrolling."',
+  ])("keeps a blank line after a short last line before %s", (next) => {
+    expect(
+      mergeLines([
+        { text: "view.", box: { x: 10, y: 0, width: 52, height: 20 } },
+        { text: next, box: { x: 10, y: 56, width: 440, height: 20 } },
+      ]),
+    ).toBe(`view.\n\n${next}`);
+  });
+
+  it.each([
+    { gap: 1.2, y: 44, separator: " ", layout: "a soft wrap" },
+    { gap: 1.5, y: 50, separator: "\n", layout: "one line break" },
+    { gap: 1.8, y: 56, separator: "\n\n", layout: "a paragraph break" },
+  ])("treats a gap of $gap line heights as $layout", ({ y, separator }) => {
+    const first = "The release adds a panel for browsing";
+    const second = "large collections.";
+    const expected = `${first}${separator}${second}`;
+    expect(
+      mergeLines([
+        { text: first, box: { x: 10, y: 0, width: 440, height: 20 } },
+        { text: second, box: { x: 10, y, width: 440, height: 20 } },
+      ]),
+    ).toBe(expected);
+  });
+
+  it("finds a paragraph break by comparing the gap to local line spacing", () => {
+    const box = (y: number) => ({ x: 10, y, width: 440, height: 20 });
+    const [first, second, third, fourth] = [
+      "The release notes describe several useful improvements.",
+      "Teams can adopt the new workflow immediately.",
+      "Administrators may disable the feature later.",
+      "Details appear in the updated handbook.",
+    ];
+    const expected = `${first}\n${second}\n${third}\n\n${fourth}`;
+    expect(
+      mergeLines([
+        { text: first, box: box(0) },
+        { text: second, box: box(27) },
+        { text: third, box: box(55) },
+        { text: fourth, box: box(105) },
+      ]),
+    ).toBe(expected);
+  });
+
+  it("starts a new line before a full-width lowercase list item", () => {
+    expect(
+      mergeLines([
+        { text: "Review the changelog before release", box: { x: 10, y: 0, width: 110, height: 20 } },
+        { text: "check the migration notes.", box: { x: 10, y: 30, width: 440, height: 20 } },
+      ]),
+    ).toBe("Review the changelog before release\ncheck the migration notes.");
+  });
+
+  it("keeps the break before an explicit numbered item at a normal gap", () => {
+    expect(
+      mergeLines([
+        { text: "The current implementation leaves this line unfinished", box: { x: 10, y: 0, width: 440, height: 20 } },
+        { text: "3. Confirm the upgraded dependencies still pass", box: { x: 10, y: 30, width: 440, height: 20 } },
+      ]),
+    ).toBe(
+      "The current implementation leaves this line unfinished\n3. Confirm the upgraded dependencies still pass",
+    );
+  });
+
+  it("keeps a visible hyphen when joining a wrapped word", () => {
+    expect(
+      mergeLines([
+        { text: "The dashboard now shows real-", box: { x: 10, y: 0, width: 440, height: 20 } },
+        { text: "time notifications.", box: { x: 10, y: 30, width: 440, height: 20 } },
+      ]),
+    ).toBe("The dashboard now shows real-time notifications.");
+  });
+
+  it.each([
+    { kind: "a currency symbol", first: "Prices start at $49", second: "per seat each month." },
+    { kind: "a degree symbol", first: "Keep the room near 20°C", second: "while charging devices." },
+  ])("joins the $kind wrap with a visible space", ({ first, second }) => {
+    const expected = `${first} ${second}`;
+    expect(
+      mergeLines([
+        { text: first, box: { x: 10, y: 0, width: 440, height: 20 } },
+        { text: second, box: { x: 10, y: 30, width: 440, height: 20 } },
+      ]),
+    ).toBe(expected);
+  });
 });
 
 describe("model prerequisites", () => {
