@@ -59,6 +59,27 @@ it("keeps reading order across fragmented UTF-8 and ignorable SSE events", () =>
   expect(reader.finish()).toEqual([]);
 });
 
+it("allows a request to run longer than the client's default deadline", async () => {
+  const { endpoint } = await httpEndpoint(async (response) => {
+    await sleep(100);
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    response.write(sseDelta("合成译文"));
+    response.end(sseDone());
+  });
+  const client = new TranslationClient({ deadlineMs: 40, idleTimeoutMs: 1500 });
+  const request = client.start({ endpoint, model: "deepseek-flash", key: "test-key" }, "Synthetic source.", {
+    deadlineMs: 1200,
+  });
+  const fragments: string[] = [];
+  const outcome = await new Promise<string>((resolve) => {
+    request.onDelta = (fragment) => fragments.push(fragment);
+    request.onSucceeded = () => resolve("success");
+    request.onFailed = (message) => resolve(message);
+  });
+  expect(outcome).toBe("success");
+  expect(fragments).toEqual(["合成译文"]);
+});
+
 it("rejects truncated and invalid streams", () => {
   const reader = new SseReader();
   expect(reader.feed(sseDelta("部分译文"))).toEqual(["部分译文"]);

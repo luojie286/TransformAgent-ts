@@ -2,19 +2,21 @@
  * Application entry point and selection-to-translation workflow.
  *
  * Ported from the Python reference (`transformagent/app.py`): the tray offers
- * capture, hotkey settings and settings; a selection runs OCR on the worker
- * thread and streams a translation into the floating window.
+ * capture, clipboard translation and settings. A selection runs OCR on the
+ * worker thread, and both sources stream into the same floating window.
  */
 
 import { performance } from "node:perf_hooks";
 import { join } from "node:path";
-import { app, Menu, Notification, Tray, nativeImage, type BrowserWindow, type Display } from "electron";
+import { app, clipboard, Menu, Notification, Tray, nativeImage, screen, type BrowserWindow, type Display } from "electron";
 import { OcrQueue } from "../ocr-worker/ocr-queue.js";
+import { inspectClipboardText } from "../core/clipboard-text.js";
 import { Shortcut } from "../core/hotkey.js";
 import { DEFAULT_HOTKEY } from "../core/hotkey.js";
 import type { Rect, ScreenFrame } from "../core/geometry.js";
 import { Settings } from "../core/settings.js";
 import { TranslationClient, type TranslationConfig, type TranslationRequest } from "../core/translation.js";
+import { MAX_SOURCE_LENGTH } from "../core/translation-limits.js";
 import { modelDirectory } from "../platform/app-paths.js";
 import { WindowsCredentialStore } from "../platform/credentials.js";
 import { WindowsEnvironment } from "../platform/environment.js";
@@ -32,11 +34,15 @@ export interface WorkflowDeps {
   settings?: Settings;
   client?: TranslationClient;
   ocrDirectory?: string;
+  readClipboardText?: () => Promise<string>;
+  captureScreen?: typeof captureAtCursor;
 }
 
 export class Workflow {
   private readonly settings: Settings;
   private readonly client: TranslationClient;
+  private readonly readClipboardText: () => Promise<string>;
+  private readonly captureScreen: typeof captureAtCursor;
   private readonly window: TranslationWindow;
   private readonly overlay = new SelectionOverlay();
   private readonly hotkey: GlobalHotkey;
@@ -46,6 +52,7 @@ export class Workflow {
   private request: TranslationRequest | null = null;
   private requestId = 0;
   private source = "";
+  private sourceDeadlineMs: number | undefined;
   private ocrRunning = false;
   private pending: { requestId: number; image: Uint8Array } | null = null;
   private started = 0;
@@ -61,6 +68,8 @@ export class Workflow {
         env: new WindowsEnvironment(),
       });
     this.client = deps.client ?? new TranslationClient();
+    this.readClipboardText = deps.readClipboardText ?? (() => clipboard.readText());
+    this.captureScreen = deps.captureScreen ?? captureAtCursor;
     this.window = new TranslationWindow({
       onDismiss: () => this.dismiss(),
       onRetry: () => this.translate(),
@@ -90,6 +99,10 @@ export class Workflow {
       {
         label: this.captureLabel,
         click: () => this.select(),
+      },
+      {
+        label: "翻译剪贴板文字",
+        click: () => this.translateClipboard(),
       },
       {
         label: "快捷键设置",
@@ -138,23 +151,55 @@ export class Workflow {
     }
     const previousWindowVisible = this.window.visible;
     this.dismiss();
+    const requestId = this.requestId;
     if (previousWindowVisible) {
       flushDesktop();
     }
-    let capture: { display: Display; frame: ScreenFrame };
     try {
-      capture = await captureAtCursor();
+      const { display, frame } = await this.captureScreen();
+      if (requestId !== this.requestId) return;
+      await this.overlay.open(frame, display, {
+        onSelected: (rect) => {
+          if (requestId === this.requestId) this.onSelected(frame, display, rect);
+        },
+        onCancelled: () => {
+          // The overlay manager already closed the window.
+        },
+      });
     } catch {
-      this.notify("截取屏幕失败，请重试。");
+      if (requestId === this.requestId) this.notify("截取屏幕失败，请重试。");
+    }
+  }
+
+  async translateClipboard(): Promise<void> {
+    this.overlay.close();
+    this.dismiss();
+    const requestId = this.requestId;
+    this.started = performance.now();
+
+    const point = screen.getCursorScreenPoint();
+    const display = screen.getDisplayNearestPoint(point);
+    const size = { width: 1, height: 1 };
+    this.window.open(display, { ...point, ...size }, size, "正在读取剪贴板…");
+
+    let text: string;
+    try {
+      text = await this.readClipboardText();
+    } catch {
+      if (requestId === this.requestId) this.window.setStatus("无法读取剪贴板，请重新复制文字。");
       return;
     }
-    const { display, frame } = capture;
-    await this.overlay.open(frame, display, {
-      onSelected: (rect) => this.onSelected(frame, display, rect),
-      onCancelled: () => {
-        // The overlay manager already closed the window.
-      },
-    });
+    if (requestId !== this.requestId) return;
+
+    const clipboardText = inspectClipboardText(text);
+    if (clipboardText.kind === "empty") {
+      this.window.setStatus("剪贴板中没有可翻译的文字，请先复制文本。");
+    } else if (clipboardText.kind === "too-long") {
+      this.window.setStatus(`剪贴板文字超过 ${MAX_SOURCE_LENGTH} 字符，请分段翻译。`);
+    } else {
+      this.window.setPreferredSize(clipboardText.size);
+      this.translateSource(text, clipboardText.deadlineMs);
+    }
   }
 
   private onSelected(frame: ScreenFrame, display: Display, rect: Rect): void {
@@ -195,10 +240,15 @@ export class Workflow {
     } else if (!text.trim()) {
       this.window.setStatus("未识别到文字，请重新框选。");
     } else {
-      this.source = text;
-      this.window.setOriginal(text);
-      this.translate();
+      this.translateSource(text);
     }
+  }
+
+  private translateSource(text: string, deadlineMs?: number): void {
+    this.source = text;
+    this.sourceDeadlineMs = deadlineMs;
+    this.window.setOriginal(text);
+    this.translate();
   }
 
   translate(): void {
@@ -220,7 +270,7 @@ export class Workflow {
     this.window.clearTranslation();
     this.window.setStatus("正在翻译…");
     const requestId = this.requestId;
-    const request = this.client.start(config, this.source);
+    const request = this.client.start(config, this.source, { deadlineMs: this.sourceDeadlineMs });
     this.request = request;
     request.onDelta = (text) => this.onDelta(requestId, text);
     request.onSucceeded = () => this.onTranslated(requestId);
@@ -270,6 +320,7 @@ export class Workflow {
   dismiss(): void {
     this.requestId += 1;
     this.source = "";
+    this.sourceDeadlineMs = undefined;
     this.pending = null;
     this.cancelTranslation();
     this.window.hide();

@@ -42,17 +42,26 @@ export class SelectionOverlay {
     window.setBounds(display.bounds);
     window.setAlwaysOnTop(true, "screen-saver");
     window.webContents.ipc.on("overlay:selected", (_event, rect: Rect) => {
+      if (this.window !== window) return;
       this.close();
       handlers.onSelected(rect);
     });
     window.webContents.ipc.on("overlay:cancel", () => {
+      if (this.window !== window) return;
       this.close();
       handlers.onCancelled();
     });
     window.on("closed", () => {
       if (this.window === window) this.window = null;
     });
-    await window.loadFile(rendererPage("overlay"));
+    try {
+      await window.loadFile(rendererPage("overlay"));
+    } catch (error) {
+      if (this.window !== window) return;
+      this.close();
+      throw error;
+    }
+    if (this.window !== window) return;
     window.webContents.send("overlay:init", {
       width: frame.width,
       height: frame.height,
