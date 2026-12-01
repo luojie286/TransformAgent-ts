@@ -29,7 +29,7 @@ function responseFor(client, endpoint) {
     let text = "";
     request.onDelta = (fragment) => { text += fragment; };
     request.onSucceeded = () => resolve({ ok: true, text });
-    request.onFailed = () => resolve({ ok: false, text });
+    request.onFailed = (error) => resolve({ ok: false, text, error });
   });
 }
 
@@ -45,6 +45,17 @@ async function main() {
   const calls = [];
   const cancelled = Promise.withResolvers();
   let targetUrl;
+  const proxied = [];
+  const proxy = createServer((request, response) => {
+    proxied.push(request.url);
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    response.end(delta(translated) + "data: [DONE]\n\n");
+  });
+  const proxyChallenges = [];
+  proxy.on("connect", (request, socket) => {
+    proxyChallenges.push({ authority: request.url, authorization: request.headers.authorization });
+    socket.end('HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm="fixture"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n');
+  });
   const provider = createServer(async (request, response) => {
     const chunks = [];
     for await (const chunk of request) chunks.push(chunk);
@@ -72,13 +83,20 @@ async function main() {
   try {
     targetUrl = await listen(target);
     const origin = await listen(provider);
-    await session.defaultSession.cookies.set({ url: origin, name: "fixture", value: "fixture-value", path: "/" });
-    assert.ok((await session.defaultSession.cookies.get({ url: origin })).some(({ name }) => name === "fixture"));
+    const desktopSession = session.defaultSession;
+    await desktopSession.setProxy({ mode: "direct" });
+    await desktopSession.cookies.set({ url: origin, name: "fixture", value: "fixture-value", path: "/" });
+    assert.ok((await desktopSession.cookies.get({ url: origin })).some(({ name }) => name === "fixture"));
 
     const client = createDesktopTranslationClient();
     assert.deepEqual(await responseFor(client, origin + "/success"), { ok: true, text: translated });
-    assert.deepEqual(await responseFor(client, origin + "/redirect"), { ok: false, text: "" });
+    assert.deepEqual(await responseFor(client, origin + "/redirect"), {
+      ok: false, text: "", error: "翻译服务返回了重定向，请检查接口地址。",
+    });
     assert.equal(targetCalls, 0);
+    assert.deepEqual(await responseFor(client, "file:///fixture.txt"), {
+      ok: false, text: "", error: "请输入 HTTPS 接口地址，或本机测试地址。",
+    });
 
     const request = client.start({ endpoint: origin + "/cancel", model: "deepseek-flash", key }, source);
     const firstDelta = await new Promise((resolve, reject) => {
@@ -90,11 +108,27 @@ async function main() {
     });
     assert.equal(firstDelta, translated);
     assert.equal(await cancelled.promise, true, "cancel closes the unfinished provider response");
-    assert.deepEqual(calls.map(({ path }) => path), ["/success", "/redirect", "/cancel"]);
-    assert.ok(calls.every((call) => call.authorized && call.cookie === undefined && call.source === source));
+    assert.deepEqual(calls, ["/success", "/redirect", "/cancel"].map((path) => ({
+      path, cookie: undefined, authorized: true, source,
+    })));
+
+    const proxyUrl = await listen(proxy);
+    await desktopSession.setProxy({
+      mode: "fixed_servers", proxyRules: new URL(proxyUrl).host, proxyBypassRules: "<-loopback>",
+    });
+    await desktopSession.closeAllConnections();
+    const proxiedUrl = origin + "/via-proxy";
+    assert.deepEqual(await responseFor(client, proxiedUrl), { ok: true, text: translated });
+    assert.deepEqual(proxied, [proxiedUrl]);
+    assert.equal(calls.length, 3);
+    const authority = new URL(origin).host;
+    assert.deepEqual(await responseFor(client, "https://" + authority + "/proxy-auth"), {
+      ok: false, text: "", error: "代理需要身份验证，请检查系统代理设置后重试。",
+    });
+    assert.deepEqual(proxyChallenges, [{ authority, authorization: undefined }]);
     console.log("Desktop Chromium transport integration passed");
   } finally {
-    await Promise.all([close(provider), close(target)]);
+    await Promise.all([close(provider), close(target), close(proxy)]);
   }
 }
 

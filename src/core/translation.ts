@@ -386,6 +386,9 @@ export class TranslationRequest {
 
 type FetchTranslation = (url: string, options: RequestInit) => Promise<Response>;
 
+/** A transport adapter can return a sanitized diagnostic instead of a raw error. */
+export class TranslationTransportError extends Error {}
+
 export interface TranslationClientOptions {
   /** Inactivity budget between transferred bytes. */
   idleTimeoutMs?: number;
@@ -441,6 +444,14 @@ export class TranslationClient {
         request.fail("翻译服务限流或额度不足，请稍后重试。");
         return;
       }
+      if (response.status === 407) {
+        request.fail("代理需要身份验证，请检查系统代理设置后重试。");
+        return;
+      }
+      if (response.status >= 300 && response.status < 400) {
+        request.fail(`翻译服务返回了重定向（HTTP ${response.status}），请检查接口地址。`);
+        return;
+      }
       if (response.status !== 200) {
         request.fail(`翻译服务请求失败（HTTP ${response.status}）。`);
         return;
@@ -461,7 +472,7 @@ export class TranslationClient {
       request.succeed();
     } catch (error) {
       if (request.isClosed) return;
-      if (error instanceof StreamError) {
+      if (error instanceof StreamError || error instanceof TranslationTransportError) {
         request.fail(error.message);
       } else {
         request.fail("无法连接翻译服务，请检查网络后重试。");

@@ -182,6 +182,29 @@ it("never forwards the key or source through a redirect", async () => {
   expect(target.calls).toHaveLength(0);
 });
 
+it("verifies injected fetch request options while streaming SSE", async () => {
+  const observed: { init?: RequestInit } = {};
+  const endpoint = "https://synthetic.example/v1/chat/completions";
+  const injectedFetch = async (_url: string, init: RequestInit): Promise<Response> => {
+    observed.init = init;
+    const body = new Uint8Array([
+      ...sseDelta("注入的译文。"),
+      ...sseDone(),
+    ]);
+    return new Response(body, {
+      status: 200,
+      headers: { "Content-Type": "text/event-stream" },
+    });
+  };
+  const client = new TranslationClient({ fetch: injectedFetch });
+  const { fragments, outcome } = await runRequest(client, endpoint);
+  expect(outcome).toBe("success");
+  expect(fragments).toEqual(["注入的译文。"]);
+  expect(observed.init?.redirect).toBe("manual");
+  expect(observed.init?.credentials).toBe("omit");
+  expect(observed.init?.signal).toBeInstanceOf(AbortSignal);
+});
+
 it("cancels quietly without emitting signals", async () => {
   const { endpoint } = await httpEndpoint(() => {
     // Hold the request open; the client cancels first.

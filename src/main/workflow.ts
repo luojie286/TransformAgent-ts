@@ -14,13 +14,14 @@ import { Shortcut } from "../core/hotkey.js";
 import { DEFAULT_HOTKEY } from "../core/hotkey.js";
 import type { Rect, ScreenFrame } from "../core/geometry.js";
 import { Settings } from "../core/settings.js";
-import { TranslationClient, type TranslationConfig, type TranslationRequest } from "../core/translation.js";
+import type { TranslationClient, TranslationConfig, TranslationRequest } from "../core/translation.js";
 import { modelDirectory } from "../platform/app-paths.js";
 import { WindowsCredentialStore } from "../platform/credentials.js";
 import { WindowsEnvironment } from "../platform/environment.js";
 import { GlobalHotkey } from "../platform/global-hotkey.js";
 import { captureAtCursor, flushDesktop } from "../platform/screen.js";
 import { JsonSettingsStore } from "../platform/settings-store.js";
+import { createDesktopTranslationClient } from "../platform/translation-client.js";
 import { openHotkeyDialog, openSettingsDialog } from "../ui/dialogs.js";
 import { SelectionOverlay } from "../ui/overlay.js";
 import { iconPath } from "../ui/paths.js";
@@ -60,7 +61,7 @@ export class Workflow {
         credentials: new WindowsCredentialStore(),
         env: new WindowsEnvironment(),
       });
-    this.client = deps.client ?? new TranslationClient();
+    this.client = deps.client ?? createDesktopTranslationClient();
     this.window = new TranslationWindow({
       onDismiss: () => this.dismiss(),
       onRetry: () => this.translate(),

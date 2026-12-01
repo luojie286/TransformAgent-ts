@@ -26,6 +26,8 @@ TypeScript 复刻自 Python/PySide6 版本，行为与界面保持一致：
 - **koffi**：Windows Credential Manager（与 python-keyring 存储布局互通）、`WH_KEYBOARD_LL` 低级键盘钩子（支持 `Alt+A+S` 这类多普通键组合）、光标与 DWM 调用。
 - **Electron `net.fetch`**：桌面翻译沿用系统网络与代理设置，接收 DeepSeek/Qwen-MT 的 SSE 流式回复。
 
+如果系统配置了受信任的 HTTPS 检查代理，代理可以读取经由它解密的 API 密钥和待译文字。
+
 ## 开发与运行
 
 需要 Node.js 24 或更高版本。OCR 模型下载后在本机运行，只有识别得到的文字会发送给翻译 API。
