@@ -397,20 +397,28 @@ export class TranslationRequest {
   }
 }
 
+type FetchTranslation = (url: string, options: RequestInit) => Promise<Response>;
+
+/** A transport adapter can return a sanitized diagnostic instead of a raw error. */
+export class TranslationTransportError extends Error {}
+
 export interface TranslationClientOptions {
   /** Inactivity budget between transferred bytes. */
   idleTimeoutMs?: number;
   /** Total budget for one request. */
   deadlineMs?: number;
+  fetch?: FetchTranslation;
 }
 
 export class TranslationClient {
   private readonly idleTimeoutMs: number;
   private readonly deadlineMs: number;
+  private readonly fetchTranslation: FetchTranslation;
 
   constructor(options: TranslationClientOptions = {}) {
     this.idleTimeoutMs = options.idleTimeoutMs ?? 15_000;
     this.deadlineMs = options.deadlineMs ?? 45_000;
+    this.fetchTranslation = options.fetch ?? ((url, init) => globalThis.fetch(url, init));
   }
 
   start(config: TranslationConfig, source: string, options: { deadlineMs?: number } = {}): TranslationRequest {
@@ -432,7 +440,7 @@ export class TranslationClient {
         Accept: "text/event-stream",
       };
       if (config.key) headers["Authorization"] = `Bearer ${config.key}`;
-      const response = await fetch(config.endpoint, {
+      const response = await this.fetchTranslation(config.endpoint, {
         method: "POST",
         headers,
         body: JSON.stringify(requestPayload(config.model, source, {
@@ -441,6 +449,7 @@ export class TranslationClient {
         })),
         // Never forward the key or source through a redirect target.
         redirect: "manual",
+        credentials: "omit",
         signal: request.signal,
       });
       if (request.isClosed) return;
@@ -450,6 +459,14 @@ export class TranslationClient {
       }
       if (response.status === 429) {
         request.fail("翻译服务限流或额度不足，请稍后重试。");
+        return;
+      }
+      if (response.status === 407) {
+        request.fail("代理需要身份验证，请检查系统代理设置后重试。");
+        return;
+      }
+      if (response.status >= 300 && response.status < 400) {
+        request.fail(`翻译服务返回了重定向（HTTP ${response.status}），请检查接口地址。`);
         return;
       }
       if (response.status !== 200) {
@@ -472,7 +489,7 @@ export class TranslationClient {
       request.succeed();
     } catch (error) {
       if (request.isClosed) return;
-      if (error instanceof StreamError) {
+      if (error instanceof StreamError || error instanceof TranslationTransportError) {
         request.fail(error.message);
       } else {
         request.fail("无法连接翻译服务，请检查网络后重试。");
