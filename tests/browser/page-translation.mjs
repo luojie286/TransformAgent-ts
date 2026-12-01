@@ -4,6 +4,7 @@ import { createServer } from "node:http";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
 import { selectionPanel } from "./selection-panel.mjs";
+import { selectAcrossWidgetEditor, selectBesideNativeControls, selectReadOnlyWidget } from "./selection-fixtures.mjs";
 
 const extension = fileURLToPath(new URL("../../dist/browser-extension", import.meta.url));
 const translated = "[data-transformagent-translation]";
@@ -33,6 +34,7 @@ const html = [
     inputTypes.map((type) => '<input id="field-' + type + '" type="' + type + '">').join("") + "</form>",
   '<div id="editable" contenteditable>Draft text in an editable area.</div>',
   '<div id="role-editor" role="textbox" tabindex="0">Text in an ARIA editor.</div>',
+  '<div id="search-editor" role="searchbox" tabindex="0">Text in a search editor.</div>',
   '<p id="failure">' + messages.failure + "</p>",
   '<p id="whitespace">' + messages.whitespace + "</p>",
   '<div style="height:1800px"></div>',
@@ -50,7 +52,7 @@ async function waitForText(locator, text) {
 }
 
 const selectText = (page, selector, text) => page.locator(selector).evaluate((element, value) => {
-  if (element.isContentEditable || element.getAttribute("role") === "textbox") element.focus();
+  if (element.isContentEditable || element.matches("[role~='textbox'],[role~='searchbox']")) element.focus();
   else document.activeElement?.blur();
   const node = element.firstChild;
   const start = node.textContent.indexOf(value);
@@ -193,6 +195,9 @@ try {
   assert.match(await whitespaceRetry.getAttribute("title"), /没有返回译文/);
   assert.deepEqual(calls.map(({ source }) => source).sort(),
     [messages.failure, messages.lead, messages.whitespace].sort());
+  await retry.evaluate((button) => button.click());
+  assert.equal(await retry.count(), 1, "a script-generated click cannot consume the retry button");
+  assert.equal(calls.filter(({ source }) => source === messages.failure).length, 1);
   await retry.click();
   await waitForText(translationAt("failure"), resultFor(messages.failure));
   await whitespaceRetry.click();
@@ -337,7 +342,11 @@ try {
   await expectEditableBlocked();
   await selectText(page, "#role-editor", "Text in");
   await expectEditableBlocked();
+  await selectText(page, "#search-editor", "Text in");
+  await expectEditableBlocked();
   await page.evaluate(() => { document.designMode = "on"; });
+  await expectEditableBlocked();
+  await selectAcrossWidgetEditor(page);
   await expectEditableBlocked();
   await page.evaluate(() => { document.designMode = "off"; });
 
@@ -365,6 +374,24 @@ try {
   await panel.waitForClosed();
   await page.locator("#long-selection").evaluate((element) => element.remove());
   assert.equal(calls.length, beforeEditable);
+
+  async function expectSelectedTranslation(text) {
+    const before = calls.length;
+    await toggle();
+    assert.equal((await panel.waitForText(resultFor(text))).original, text);
+    assert.deepEqual(calls.slice(before).map(({ source }) => source), [text]);
+    await page.keyboard.press("Escape");
+    await panel.waitForClosed();
+  }
+
+  const checkboxText = "Read the checkbox instructions.";
+  await selectBesideNativeControls(page, checkboxText);
+  await expectSelectedTranslation(checkboxText);
+  for (const mode of ["open", "closed"]) {
+    const text = "Read-only text inside an " + mode + " component.";
+    await selectReadOnlyWidget(page, mode, text);
+    await expectSelectedTranslation(text);
+  }
 
   const formText = "Account preferences";
   await selectText(page, "#form-help", formText);

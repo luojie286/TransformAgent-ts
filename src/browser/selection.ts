@@ -1,7 +1,11 @@
 (() => {
   if (globalThis.transformAgentSelection) return;
 
-  const EDITABLE_CONTROL = "input,textarea,select,[role~='textbox']";
+  const NATIVE_TEXT_CONTROL = "input,textarea,select";
+  const EDITABLE_CONTROL = "textarea,select,[role~='textbox'],[role~='searchbox']";
+  const NON_TEXT_INPUT_TYPES = new Set([
+    "button", "checkbox", "color", "file", "hidden", "image", "radio", "range", "reset", "submit",
+  ]);
   const EDITABLE_MESSAGE = "输入框中的文字不能用划词翻译。";
   const GAP = 8;
   const cache = globalThis.transformAgentTranslationCache;
@@ -57,7 +61,9 @@
   }
 
   function isEditable(element: Element): boolean {
-    return element.matches(EDITABLE_CONTROL) || (element instanceof HTMLElement && element.isContentEditable);
+    return element.matches(EDITABLE_CONTROL) ||
+      (element instanceof HTMLInputElement && !NON_TEXT_INPUT_TYPES.has(element.type)) ||
+      (element instanceof HTMLElement && element.isContentEditable);
   }
 
   function insideEditor(element: Element | null): boolean {
@@ -71,16 +77,21 @@
 
   function includesEditor(range: Range): boolean {
     const ancestor = range.commonAncestorContainer;
-    const root = ancestor instanceof Element ? ancestor : ancestor.parentElement ?? document.documentElement;
+    const root = ancestor instanceof ShadowRoot ? ancestor.host :
+      ancestor instanceof Element ? ancestor : ancestor.parentElement ?? document.documentElement;
     if (insideEditor(root)) return true;
 
     // Composed ranges use the host as a boundary for components. Once a host
     // intersects the selection, inspect its shadow tree for editable controls.
-    const pending = [{ element: root, checkIntersection: true }];
+    const initial = ancestor instanceof ShadowRoot ? Array.from(ancestor.children) : [root];
+    const pending = initial.map((element) => ({ element, checkIntersection: true }));
     while (pending.length) {
       const { element, checkIntersection } = pending.pop()!;
       if (checkIntersection && !range.intersectsNode(element)) continue;
-      if (isEditable(element)) return true;
+      // A hidden native field contributes no visible selection text. Custom
+      // editors can have displayed children even when their own box is absent.
+      if (isEditable(element) && (!element.matches(NATIVE_TEXT_CONTROL) ||
+          element.checkVisibility({ visibilityProperty: true }))) return true;
       for (const child of element.children) pending.push({ element: child, checkIntersection });
       const shadow = shadowRootOf(element);
       if (shadow) {
@@ -88,6 +99,24 @@
       }
     }
     return false;
+  }
+
+  function narrowShadowRange(selection: Selection, boundary: StaticRange): StaticRange {
+    const shadowRoots = new Set<ShadowRoot>();
+    let current = boundary;
+    // Chromium can rescope a selection made inside a shadow tree to its host.
+    // Refine a single-host selection until its precise endpoints are in view.
+    while (current.startContainer === current.endContainer && current.endOffset === current.startOffset + 1) {
+      const host = current.startContainer.childNodes[current.startOffset];
+      const shadow = host instanceof Element ? shadowRootOf(host) : null;
+      if (!shadow || shadowRoots.has(shadow)) break;
+      shadowRoots.add(shadow);
+      const [refined] = selection.getComposedRanges({ shadowRoots: Array.from(shadowRoots) });
+      // Keep the broader range if the precise endpoints span different roots.
+      if (!refined || refined.startContainer.getRootNode() !== refined.endContainer.getRootNode()) break;
+      current = refined;
+    }
+    return current;
   }
 
   function readSelection(maxLength: number): Snapshot | null {
@@ -101,15 +130,15 @@
     }
 
     const selected = window.getSelection();
-    if (!selected || selected.isCollapsed || selected.rangeCount === 0) return null;
-    const text = selected.toString().trim();
-    if (!text) return null;
-
+    if (!selected) return null;
     const boundaries = selected.getComposedRanges();
-    if (selected.rangeCount !== 1 || boundaries.length !== 1) {
+    if (boundaries.length === 0) return null;
+    if (selected.rangeCount > 1 || boundaries.length !== 1) {
       return { text: "", anchor: focusAnchor, problem: "请一次选择一段文字。" };
     }
-    const [boundary] = boundaries;
+    const boundary = narrowShadowRange(selected, boundaries[0]);
+    const text = selected.toString().trim();
+    if (boundary.collapsed || !text) return null;
     const range = document.createRange();
     range.setStart(boundary.startContainer, boundary.startOffset);
     range.setEnd(boundary.endContainer, boundary.endOffset);
