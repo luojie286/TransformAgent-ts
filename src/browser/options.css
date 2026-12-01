@@ -69,6 +69,10 @@ h1 {
   font-weight: 600;
 }
 
+.field-input + .field-label {
+  margin-top: 12px;
+}
+
 .field-input {
   width: 100%;
   padding: 9px 11px;

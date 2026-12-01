@@ -8,6 +8,7 @@ import { selectionPanel } from "./selection-panel.mjs";
 const extension = fileURLToPath(new URL("../../dist/browser-extension", import.meta.url));
 const translated = "[data-transformagent-translation]";
 const selectedWord = "paragraph";
+const chineseSource = "这段文字已经是简体中文。";
 const inputTypes = ["text", "password", "email", "number", "date"];
 const editableMessage = "输入框中的文字不能用划词翻译。";
 const capacityPrefix = "Capacity fixture paragraph ";
@@ -25,7 +26,7 @@ const html = [
   "<nav><p>Navigation tools</p></nav>",
   '<main lang="en">',
   '<p id="lead">Read the original <a href="/notes">release notes</a>.<span style="display:none">Hidden text</span></p>',
-  '<p id="chinese" lang="zh-CN">这段文字已经是简体中文。</p>',
+  '<p id="chinese" lang="zh-CN">' + chineseSource + "</p>",
   '<form><p id="form-help">Account preferences</p>' +
     inputTypes.map((type) => '<input id="field-' + type + '" type="' + type + '">').join("") + "</form>",
   '<div id="editable" contenteditable>Draft text in an editable area.</div>',
@@ -76,6 +77,7 @@ try {
   const worker = context.serviceWorkers()[0] ??
     await context.waitForEvent("serviceworker", { timeout: 10_000 });
   const extensionId = new URL(worker.url()).host;
+  const optionsUrl = "chrome-extension://" + extensionId + "/browser/options.html";
 
   const calls = [];
   await context.route("https://api.deepseek.com/**", async (route) => {
@@ -87,10 +89,12 @@ try {
       await route.abort().catch(() => {});
       return;
     }
+    const instruction = body.messages.find(({ role }) => role === "system").content;
     calls.push({
       source,
       model: body.model,
       method: request.method(),
+      target: /^Translate the source into natural ([^.]+)\./.exec(instruction)?.[1],
       // Record only a boolean so the fixture key is never exposed by logs.
       hasAuthorization: request.headers()["authorization"] === "Bearer browser-fixture-key",
     });
@@ -127,8 +131,13 @@ try {
   const settingsOpened = context.waitForEvent("page", { timeout: 10_000 });
   await toggle();
   const options = await settingsOpened;
-  await options.waitForURL("chrome-extension://" + extensionId + "/browser/options.html");
+  await options.waitForURL(optionsUrl);
   assert.equal(calls.length, 0);
+  await options.getByLabel("目标语种").selectOption("ko");
+  await options.locator("#save-btn").click();
+  await waitForText(options.locator("#status"), "已保存目标语种。请配置 DeepSeek API 密钥。");
+  assert.equal(await options.locator("#status.is-ok").count(), 0);
+  await options.getByLabel("目标语种").selectOption("zh-CN");
   await options.locator("#api-key").fill("browser-fixture-key");
   await options.locator("#save-btn").click();
   await waitForText(options.locator("#status"), "已保存 API 密钥。");
@@ -191,12 +200,13 @@ try {
             port.onMessage.addListener(({ id, error }) => {
               if (typeof error !== "string" || !error) return;
               replies.push(id);
-              if (replies.length !== 2) return;
+              if (replies.length !== 3) return;
               clearTimeout(timeout);
               resolve(replies.sort());
             });
-            port.postMessage({ type: "translate", id: 1, text: "   " });
-            port.postMessage({ type: "translate", id: 2, text: "x".repeat(6001) });
+            port.postMessage({ type: "translate", id: 1, text: "   ", targetLanguage: "zh-CN" });
+            port.postMessage({ type: "translate", id: 2, text: "x".repeat(6001), targetLanguage: "zh-CN" });
+            port.postMessage({ type: "translate", id: 3, text: "Unexpected target", targetLanguage: "unknown" });
           });
         } finally {
           port.disconnect();
@@ -205,7 +215,7 @@ try {
     });
     return result.result;
   }, tabId);
-  assert.deepEqual(invalidJobReplies, [1, 2], "invalid jobs with IDs must release both request slots");
+  assert.deepEqual(invalidJobReplies, [1, 2, 3], "invalid jobs with IDs must receive clear failures");
 
   await page.locator("#below").scrollIntoViewIfNeeded();
   await waitForText(translationAt("below"), resultFor(messages.below));
@@ -247,7 +257,7 @@ try {
                 clearTimeout(timeout);
                 resolve(error);
               });
-              port.postMessage({ type: "translate", id: 0, text: prefix + index });
+              port.postMessage({ type: "translate", id: 0, text: prefix + index, targetLanguage: "zh-CN" });
             }
           });
         } finally {
@@ -352,6 +362,140 @@ try {
   assert.equal(await page.locator("[data-transformagent-selection]").count(), 0);
   await toggle();
   await page.locator(translated).first().waitFor({ state: "detached", timeout: 12_000 });
+
+  assert.ok(calls.every(({ target }) => target === "Simplified Chinese"));
+
+  async function saveLanguage(code) {
+    const preferences = await context.newPage();
+    await preferences.goto(optionsUrl);
+    const picker = preferences.getByLabel("目标语种");
+    await picker.selectOption(code);
+    assert.equal(await preferences.locator("#api-key").inputValue(), "");
+    await preferences.locator("#save-btn").click();
+    await waitForText(preferences.locator("#status"), "已保存翻译设置。");
+    await preferences.reload();
+    await waitForText(preferences.locator("#status"), "已保存 API 密钥。");
+    assert.equal(await picker.inputValue(), code);
+    await preferences.close();
+  }
+
+  await page.evaluate(() => {
+    window.getSelection()?.removeAllRanges();
+    document.activeElement?.blur();
+  });
+  await saveLanguage("ja");
+  const beforeJapanese = calls.length;
+  await toggle();
+  await waitForText(translationAt("chinese"), resultFor(chineseSource));
+  assert.equal(await translationAt("chinese").getAttribute("lang"), "ja");
+
+  await saveLanguage("en");
+  const laterSource = "A paragraph loaded after the language setting was changed.";
+  await page.evaluate((source) => {
+    const element = document.createElement("p");
+    element.id = "language-later";
+    element.textContent = source;
+    document.querySelector("main").prepend(element);
+    window.scrollTo(0, 0);
+  }, laterSource);
+  await waitForText(translationAt("language-later"), resultFor(laterSource));
+  assert.ok(calls.slice(beforeJapanese).every(({ target }) => target === "Japanese"));
+  await toggle();
+  await page.locator(translated).first().waitFor({ state: "detached", timeout: 12_000 });
+
+  const beforeEnglish = calls.length;
+  await toggle();
+  await waitForText(translationAt("chinese"), resultFor(chineseSource));
+  assert.equal(await translationAt("chinese").getAttribute("lang"), "en");
+  assert.deepEqual(calls.slice(beforeEnglish).map(({ target, source }) => [target, source]), [["English", chineseSource]]);
+  await toggle();
+  await page.locator(translated).first().waitFor({ state: "detached", timeout: 12_000 });
+
+  const chineseSelection = "简体中文";
+  await selectText(page, "#chinese", chineseSelection);
+  await toggle();
+  assert.equal((await panel.waitForText(resultFor(chineseSelection))).lang, "en");
+  assert.equal(calls.at(-1).target, "English");
+  assert.equal(calls.at(-1).source, chineseSelection);
+  await page.keyboard.press("Escape");
+  await panel.waitForClosed();
+
+  const unreadableSettings = await context.newPage();
+  await unreadableSettings.addInitScript(() => {
+    if (location.protocol === "chrome-extension:") {
+      chrome.storage.local.get = async () => { throw new Error("Synthetic settings read error"); };
+    }
+  });
+  await unreadableSettings.goto(optionsUrl);
+  await waitForText(unreadableSettings.locator("#status"), "无法读取设置，请重新打开此页。");
+  assert.ok(await unreadableSettings.locator("#save-btn").isDisabled());
+  assert.ok(await unreadableSettings.getByLabel("目标语种").isDisabled());
+  await unreadableSettings.locator("form").evaluate((form) => form.requestSubmit());
+  await unreadableSettings.close();
+  assert.equal(await worker.evaluate(async () => (await chrome.storage.local.get("targetLanguage")).targetLanguage), "en");
+
+  const replaceParagraphs = (paragraphs) => page.evaluate((paragraphs) => {
+    document.documentElement.removeAttribute("lang");
+    window.getSelection()?.removeAllRanges();
+    const main = document.createElement("main");
+    for (const { id, text, lang } of paragraphs) {
+      const paragraph = document.createElement("p");
+      paragraph.id = id;
+      paragraph.textContent = text;
+      if (lang) paragraph.lang = lang;
+      main.append(paragraph);
+    }
+    document.body.replaceChildren(main);
+  }, paragraphs);
+  const stopPageTranslation = async () => {
+    await toggle();
+    await page.locator(translated).first().waitFor({ state: "detached", timeout: 12_000 });
+  };
+
+  const english = "The town library opens at eight every morning. Readers can borrow books, reserve a quiet table, and ask the librarians for research help.";
+  const spanish = "La biblioteca del barrio abre temprano cada mañana. Los lectores pueden pedir libros prestados, reservar una mesa y hablar con los bibliotecarios.";
+  await replaceParagraphs([{ id: "untagged-en", text: english }, { id: "untagged-es", text: spanish }]);
+  const beforeUntagged = calls.length;
+  await toggle();
+  await waitForText(translationAt("untagged-es"), resultFor(spanish));
+  assert.equal(await translationAt("untagged-en").count(), 0);
+  await stopPageTranslation();
+  assert.deepEqual(calls.slice(beforeUntagged).map(({ source }) => source), [spanish]);
+
+  for (const [target, source, already] of [
+    ["ja", "An English paragraph mentions あ and 字 as examples in this sentence.", "React コンポーネントの useState hook の使い方"],
+    ["ko", "The character 한 appears once in this otherwise English sentence.", "React 컴포넌트에서 useState hook 사용법"],
+  ]) {
+    await saveLanguage(target);
+    await replaceParagraphs([{ id: "mixed", text: source, lang: target }, { id: "already", text: already, lang: target }]);
+    const beforeMixed = calls.length;
+    await toggle();
+    await waitForText(translationAt("mixed"), resultFor(source));
+    assert.equal(await translationAt("already").count(), 0);
+    await stopPageTranslation();
+    assert.deepEqual(calls.slice(beforeMixed).map(({ source }) => source), [source]);
+  }
+
+  const chineseParagraphs = [
+    { id: "simplified", text: "这一段文字使用简体中文。", lang: "zh-Hans" },
+    { id: "traditional", text: "這一段文字使用繁體中文。", lang: "zh-Hant" },
+    { id: "untagged-han", text: "这段汉字正文没有标注语种。" },
+    { id: "untagged-ja-news", text: "日本銀行が金融政策決定会合で利上げを決定" },
+    { id: "untagged-ja-title", text: "東京都知事選挙の結果発表" },
+  ];
+  for (const [target, chineseIds] of [["zh-CN", ["traditional"]], ["zh-TW", ["simplified", "untagged-han"]]]) {
+    const wantedIds = [...chineseIds, "untagged-ja-news", "untagged-ja-title"];
+    await saveLanguage(target);
+    await replaceParagraphs(chineseParagraphs);
+    const beforeChinese = calls.length;
+    await toggle();
+    for (const { id, text } of chineseParagraphs.filter(({ id }) => wantedIds.includes(id))) {
+      await waitForText(translationAt(id), resultFor(text));
+    }
+    await stopPageTranslation();
+    assert.deepEqual(calls.slice(beforeChinese).map(({ source }) => source).sort(),
+      chineseParagraphs.filter(({ id }) => wantedIds.includes(id)).map(({ text }) => text).sort());
+  }
 
   assert.ok(calls.every(({ method, model, hasAuthorization }) =>
     method === "POST" && model === "deepseek-flash" && hasAuthorization));

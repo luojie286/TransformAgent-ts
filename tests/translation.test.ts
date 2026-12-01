@@ -6,6 +6,7 @@ import {
   TranslationClient,
   requestPayload,
 } from "../src/core/translation.js";
+import type { TranslationTarget } from "../src/core/translation-targets.js";
 import {
   closeHttpEndpoints,
   httpEndpoint,
@@ -90,6 +91,56 @@ it("rejects truncated and invalid streams", () => {
   expect(() => new SseReader().feed(new TextEncoder().encode("data: {invalid}\n\n"))).toThrowError(
     /无法解析/,
   );
+});
+
+it("targets the default and explicit zh-CN DeepSeek instructions identically", () => {
+  const source = "The pull request fixes a race condition.";
+  const defaultPayload = requestPayload("deepseek-flash", source, { endpoint: DEEPSEEK_ENDPOINT });
+  const explicitPayload = requestPayload("deepseek-flash", source, {
+    endpoint: DEEPSEEK_ENDPOINT,
+    targetLanguage: "zh-CN",
+  });
+  const system = (defaultPayload["messages"] as { content: string }[])[0].content;
+  expect(system).toContain("Translate the source into natural Simplified Chinese.");
+  expect(system).toBe((explicitPayload["messages"] as { content: string }[])[0].content);
+});
+
+it("builds a natural Japanese DeepSeek prompt while preserving known terms", () => {
+  const source = "GitHubでpull requestを確認します。";
+  const payload = requestPayload("deepseek-flash", source, {
+    endpoint: DEEPSEEK_ENDPOINT,
+    targetLanguage: "ja",
+  });
+  const [system, user] = payload["messages"] as { role: string; content: string }[];
+  expect(system.content).toContain("Translate the source into natural Japanese.");
+  expect(system.content).not.toContain("Chinese translation");
+  expect(system.content).toContain("GitHub");
+  expect(system.content).toContain("pull request");
+  expect(user).toEqual({ role: "user", content: source });
+});
+
+it("falls back to the default payload for a runtime-invalid target language", () => {
+  const source = "The pull request fixes a race condition.";
+  const invalid = "xx-XX" as unknown as TranslationTarget;
+  const defaultPayload = requestPayload("deepseek-flash", source, { endpoint: DEEPSEEK_ENDPOINT });
+  const fallbackPayload = requestPayload("deepseek-flash", source, {
+    endpoint: DEEPSEEK_ENDPOINT,
+    targetLanguage: invalid,
+  });
+  expect(fallbackPayload).toEqual(defaultPayload);
+});
+
+it("sends qwen-mt-flash zh-TW controls in Traditional Chinese", () => {
+  const payload = requestPayload("qwen-mt-flash", "Pull request 更新。", {
+    targetLanguage: "zh-TW",
+  });
+  expect(payload["messages"]).toEqual([{ role: "user", content: "Pull request 更新。" }]);
+  const options = payload["translation_options"] as {
+    target_lang: string;
+    domains: string;
+  };
+  expect(options.target_lang).toBe("Traditional Chinese");
+  expect(options.domains).toContain("Traditional Chinese");
 });
 
 it("retains English glossary terms inside Japanese text", () => {

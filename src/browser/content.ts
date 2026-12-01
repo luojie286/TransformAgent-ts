@@ -14,12 +14,15 @@
   ].join(",");
   const EXCLUDED_BLOCKS = `${EXCLUDED},a`;
   const MAX_CONCURRENT = 2;
+  const LETTER = /\p{L}/u;
 
   interface Paragraph {
     source: string;
     nearby: boolean;
     pending: number | null;
     output: HTMLSpanElement | null;
+    sourceLanguage: string;
+    skipped: boolean;
   }
 
   function readSource(element: HTMLElement): string {
@@ -45,16 +48,8 @@
     return parts.join("").replace(/\s+/g, " ").trim();
   }
 
-  function needsTranslation(source: string, element: HTMLElement): boolean {
-    if (source.length < 2) return false;
-    const letters = source.match(/\p{L}/gu);
-    if (!letters) return false;
-    // For pages without language tags, kana distinguishes Japanese text from
-    // Chinese. A Japanese lang tag also covers short kanji-only headings.
-    const language = element.closest("[lang]")?.getAttribute("lang") ?? "";
-    if (/^ja(?:-|$)/i.test(language) || /[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(source)) return true;
-    const han = source.match(/\p{Script=Han}/gu)?.length ?? 0;
-    return han * 2 <= letters.length;
+  function languageOf(element: HTMLElement): string {
+    return (element.closest("[lang]")?.getAttribute("lang") ?? "").trim().slice(0, 64).toLowerCase();
   }
 
   function contentRoots(): Element[] {
@@ -84,7 +79,10 @@
     private port: chrome.runtime.Port | null = null;
     private nextId = 0;
 
-    constructor(private readonly maxSourceLength: number) {}
+    constructor(
+      private readonly maxSourceLength: number,
+      private readonly targetLanguage: BrowserTranslationTarget,
+    ) {}
 
     start(): void {
       this.mutations.observe(document.documentElement, {
@@ -181,19 +179,20 @@
       if (!this.inScope(element)) return;
       const previous = this.paragraphs.get(element);
       const source = readSource(element);
-      if (source.length > this.maxSourceLength || !needsTranslation(source, element)) {
+      if (source.length < 2 || source.length > this.maxSourceLength || !LETTER.test(source)) {
         if (previous) this.remove(element, previous);
         return;
       }
 
-      if (previous?.source === source) {
+      const sourceLanguage = languageOf(element);
+      if (previous?.source === source && previous.sourceLanguage === sourceLanguage) {
         if (previous.output && previous.output.parentNode !== element) element.append(previous.output);
         return;
       }
 
       // Recycled SPA nodes can still have a request for their old text.
       if (previous) this.remove(element, previous);
-      this.paragraphs.set(element, { source, nearby: false, pending: null, output: null });
+      this.paragraphs.set(element, { source, sourceLanguage, nearby: false, pending: null, output: null, skipped: false });
       this.intersection.observe(element);
     }
 
@@ -233,9 +232,9 @@
     private translateNearby(): void {
       for (const [element, paragraph] of this.paragraphs) {
         if (this.requests.size >= MAX_CONCURRENT) return;
-        if (!paragraph.nearby || paragraph.pending !== null || paragraph.output ||
+        if (!paragraph.nearby || paragraph.pending !== null || paragraph.output || paragraph.skipped ||
             !this.inScope(element) || !element.getClientRects().length || getComputedStyle(element).visibility !== "visible") continue;
-        if (readSource(element) !== paragraph.source) {
+        if (readSource(element) !== paragraph.source || languageOf(element) !== paragraph.sourceLanguage) {
           this.scheduleScan(element);
           continue;
         }
@@ -243,7 +242,10 @@
         const id = this.nextId++;
         paragraph.pending = id;
         this.requests.set(id, element);
-        if (!this.send({ type: "translate", id, text: paragraph.source })) {
+        if (!this.send({
+          type: "translate", id, text: paragraph.source,
+          targetLanguage: this.targetLanguage, sourceLanguage: paragraph.sourceLanguage,
+        })) {
           this.receive({ id, error: "无法连接扩展服务。" }, false);
         }
       }
@@ -256,18 +258,19 @@
       const paragraph = this.paragraphs.get(element);
       if (paragraph?.pending !== result.id) return;
       paragraph.pending = null;
-      if (this.inScope(element) && readSource(element) === paragraph.source) {
-        this.showResult(element, paragraph, result);
+      if (this.inScope(element) && readSource(element) === paragraph.source && languageOf(element) === paragraph.sourceLanguage) {
+        if ("skipped" in result) paragraph.skipped = true;
+        else this.showResult(element, paragraph, result);
       } else {
         this.scheduleScan(element);
       }
       if (continueQueue) this.translateNearby();
     }
 
-    private showResult(element: HTMLElement, paragraph: Paragraph, result: PageTranslationResult): void {
+    private showResult(element: HTMLElement, paragraph: Paragraph, result: PageTranslationOutcome): void {
       const output = document.createElement("span");
       output.dataset.transformagentTranslation = "";
-      output.lang = "zh-CN";
+      output.lang = this.targetLanguage;
       output.dir = "ltr";
       output.translate = false;
       Object.assign(output.style, {
@@ -281,6 +284,7 @@
       } else {
         const retry = document.createElement("button");
         retry.type = "button";
+        retry.lang = "zh-CN";
         retry.textContent = "翻译失败 · 重试";
         retry.title = result.error;
         retry.addEventListener("click", (event) => {
@@ -311,10 +315,10 @@
       status = "off";
     } else if (!command.hasKey) {
       status = "needs-key";
-    } else if (globalThis.transformAgentSelection?.open(command.maxSourceLength)) {
+    } else if (globalThis.transformAgentSelection?.open(command.maxSourceLength, command.targetLanguage)) {
       status = "selection";
     } else {
-      page = new PageTranslation(command.maxSourceLength);
+      page = new PageTranslation(command.maxSourceLength, command.targetLanguage);
       page.start();
       status = "on";
     }
