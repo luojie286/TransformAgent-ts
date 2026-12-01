@@ -141,6 +141,16 @@ try {
   const options = await settingsOpened;
   await options.waitForURL(optionsUrl);
   assert.equal(calls.length, 0);
+  const binding = await worker.evaluate(async () =>
+    (await chrome.commands.getAll()).find(({ name }) => name === "_execute_action")?.shortcut);
+  assert.equal(binding, process.platform === "darwin" ? "Command+Shift+Y" : "Ctrl+Shift+Y");
+  await waitForText(options.locator("#shortcut-status"), binding);
+  const shortcutSettingsOpened = context.waitForEvent("page", { timeout: 10_000 });
+  await options.getByRole("button", { name: "管理快捷键" }).click();
+  const shortcutSettings = await shortcutSettingsOpened;
+  await shortcutSettings.waitForURL((url) => url.protocol === "chrome:" && url.hostname === "extensions" &&
+    url.pathname.replace(/\/$/, "") === "/shortcuts");
+  await shortcutSettings.close();
   await options.getByLabel("目标语种").selectOption("ko");
   await options.locator("#save-btn").click();
   await waitForText(options.locator("#status"), "已保存目标语种。请配置 DeepSeek API 密钥。");
@@ -151,6 +161,16 @@ try {
   await waitForText(options.locator("#status"), "已保存 API 密钥。");
   assert.equal(await options.locator("#api-key").inputValue(), "");
   await options.close();
+
+  const unassignedOptions = await context.newPage();
+  await unassignedOptions.addInitScript(() => {
+    if (location.protocol === "chrome-extension:") {
+      chrome.commands.getAll = async () => [{ name: "_execute_action", shortcut: "" }];
+    }
+  });
+  await unassignedOptions.goto(optionsUrl);
+  await waitForText(unassignedOptions.locator("#shortcut-status"), "当前未绑定快捷键。");
+  await unassignedOptions.close();
 
   await toggle();
   const translationAt = (id) => page.locator("#" + id + " > " + translated);

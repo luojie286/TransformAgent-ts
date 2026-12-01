@@ -23,6 +23,8 @@ Windows 11 x64 屏幕翻译工具。默认按 `Ctrl+Alt+Shift+Y`，在光标所�
 
 使用划词翻译时，先在网页主文档中选中文字，再点击扩展图标。选区旁会显示原文和译文，可以按 `Esc` 或点击窗口外关闭。整页翻译开启时，点击图标会先关闭整页翻译。扩展会在本地拦截输入控件、可编辑区域和嵌入页面中的选区。
 
+浏览器中的翻译快捷键与扩展图标执行同一操作。建议键是 `Ctrl+Shift+Y`，macOS 上为 `Command+Shift+Y`。扩展选项页会显示当前绑定，选择「管理快捷键」可在浏览器中调整。
+
 扩展使用 DeepSeek 官方接口和 `deepseek-flash`。密钥保存在当前浏览器的扩展设置中，网页正文在点击开启后按段发送给 DeepSeek。首版支持普通 HTTP(S) 页面的主文档。
 
 浏览器集成测试需要先执行 `npx playwright install chromium --no-shell`，再运行 `npm run test:browser`。测试使用合成网页和模拟翻译响应。
