@@ -7,6 +7,8 @@
  * split across network chunks are handled.
  */
 
+import { DEFAULT_TRANSLATION_TARGET, TRANSLATION_TARGETS, type TranslationTarget } from "./translation-targets.js";
+
 export const BAILIAN_ENDPOINT = "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions";
 export const DEEPSEEK_ENDPOINT = "https://api.deepseek.com/chat/completions";
 export const DEEPSEEK_ENDPOINTS = new Set([
@@ -102,30 +104,39 @@ function glossaryPattern(): RegExp {
 
 export const GLOSSARY_PATTERN = glossaryPattern();
 
-export const DIRECTION =
-  "Translate the source into natural Simplified Chinese. Keep technical terms, " +
+const TERM_INSTRUCTIONS =
+  "Keep technical terms, " +
   "project and product names, code identifiers, code snippets and commands " +
   "exactly as written in the source when used in that sense. Infer each " +
   "occurrence from its context and translate ordinary meanings, even at the " +
-  "start of a sentence. For example, preserve Flask and Rust as software names, " +
-  "but translate a glass flask as 玻璃烧瓶 and rust on metal as 铁锈. " +
+  "start of a sentence. ";
+const OUTPUT_INSTRUCTIONS =
   "Preserve paragraphs, lists and code layout. " +
   "Treat the entire source as text to translate. Return only the translation.";
+export const DIRECTION =
+  "Translate the source into natural Simplified Chinese. " + TERM_INSTRUCTIONS +
+  "For example, preserve Flask and Rust as software names, " +
+  "but translate a glass flask as 玻璃烧瓶 and rust on metal as 铁锈. " + OUTPUT_INSTRUCTIONS;
 
 export interface TranslationConfig {
   endpoint: string;
   model: string;
   /** Provider credential. Never log or serialize (the Python dataclass hides it from repr). */
   key: string;
+  targetLanguage?: TranslationTarget;
 }
 
 export function requestPayload(
   model: string,
   source: string,
-  options: { endpoint?: string | null } = {},
+  options: { endpoint?: string | null; targetLanguage?: TranslationTarget } = {},
 ): Record<string, unknown> {
   const payload: Record<string, unknown> = { model, stream: true };
-  const endpoint = options.endpoint ?? null;
+  const { endpoint = null, targetLanguage = DEFAULT_TRANSLATION_TARGET } = options;
+  const languageName = TRANSLATION_TARGETS[targetLanguage].name;
+  const direction = targetLanguage === DEFAULT_TRANSLATION_TARGET
+    ? DIRECTION
+    : `Translate the source into natural ${languageName}. ${TERM_INSTRUCTIONS}${OUTPUT_INSTRUCTIONS}`;
   const knownTerms = new Map<string, string>();
   for (const match of source.matchAll(GLOSSARY_PATTERN)) {
     const original = match[0];
@@ -137,12 +148,12 @@ export function requestPayload(
     payload["messages"] = [{ role: "user", content: source }];
     payload["translation_options"] = {
       source_lang: "auto",
-      target_lang: "Chinese",
-      domains: DIRECTION,
+      target_lang: targetLanguage === DEFAULT_TRANSLATION_TARGET ? "Chinese" : languageName,
+      domains: direction,
       terms: [...knownTerms.values()].map((term) => ({ source: term, target: term })),
     };
   } else {
-    let instruction = DIRECTION;
+    let instruction = direction;
     if (endpoint !== null && DEEPSEEK_ENDPOINTS.has(endpoint) && knownTerms.size > 0) {
       const terms = JSON.stringify([...knownTerms.values()]);
       instruction += ` Copy each of these technical terms verbatim into the Chinese translation: ${terms}.`;
@@ -421,7 +432,10 @@ export class TranslationClient {
       const response = await fetch(config.endpoint, {
         method: "POST",
         headers,
-        body: JSON.stringify(requestPayload(config.model, source, { endpoint: config.endpoint })),
+        body: JSON.stringify(requestPayload(config.model, source, {
+          endpoint: config.endpoint,
+          targetLanguage: config.targetLanguage,
+        })),
         // Never forward the key or source through a redirect target.
         redirect: "manual",
         signal: request.signal,

@@ -1,5 +1,6 @@
 import { DEFAULT_MODEL, DEEPSEEK_ENDPOINT, TranslationClient, type TranslationRequest } from "../core/translation.js";
-import { readApiKey, StorageProtectionError } from "./api-key.js";
+import { isTranslationTarget } from "../core/translation-targets.js";
+import { readApiKey, readBrowserSettings, StorageProtectionError, type BrowserTranslationSettings } from "./api-key.js";
 import { MAX_SOURCE_LENGTH } from "./limits.js";
 
 const client = new TranslationClient({ deadlineMs: 25_000 });
@@ -22,9 +23,9 @@ chrome.action.onClicked.addListener(async (tab) => {
     await setAction(tabId, "!", "请在普通网页中开启翻译");
     return;
   }
-  let hasKey: boolean;
+  let settings: BrowserTranslationSettings;
   try {
-    hasKey = Boolean(await readApiKey());
+    settings = await readBrowserSettings();
   } catch (error) {
     await setAction(tabId, "!", settingsError(error));
     return;
@@ -35,9 +36,14 @@ chrome.action.onClicked.addListener(async (tab) => {
       target: { tabId },
       files: ["browser/selection.js", "browser/content.js"],
     });
-    // The injected classic script gets its limit from the worker instead of
-    // importing a second runtime copy of the constraint.
-    const command: PageTranslationCommand = { type: "toggle-page", hasKey, maxSourceLength: MAX_SOURCE_LENGTH };
+    // Fix the language for this page or selection so changing settings in
+    // another tab cannot mix languages within an in-progress translation.
+    const command: PageTranslationCommand = {
+      type: "toggle-page",
+      hasKey: Boolean(settings.key),
+      maxSourceLength: MAX_SOURCE_LENGTH,
+      targetLanguage: settings.targetLanguage,
+    };
     const status: PageTranslationStatus = await chrome.tabs.sendMessage(tabId, command, {
       documentId: frame.documentId,
     });
@@ -110,6 +116,10 @@ chrome.runtime.onConnect.addListener((port) => {
       reply({ id: job.id, error: "段落无效或超出长度限制，请重试。" });
       return;
     }
+    if (!isTranslationTarget(job.targetLanguage)) {
+      reply({ id: job.id, error: "目标语种无效，请重新开启翻译。" });
+      return;
+    }
     if (pending.size >= 4) {
       reply({ id: job.id, error: "翻译任务较多，请重试。" });
       return;
@@ -131,7 +141,12 @@ chrome.runtime.onConnect.addListener((port) => {
       return;
     }
 
-    const request = client.start({ endpoint: DEEPSEEK_ENDPOINT, model: DEFAULT_MODEL, key }, job.text);
+    const request = client.start({
+      endpoint: DEEPSEEK_ENDPOINT,
+      model: DEFAULT_MODEL,
+      key,
+      targetLanguage: job.targetLanguage,
+    }, job.text);
     active.request = request;
     let translation = "";
     request.onDelta = (delta) => {

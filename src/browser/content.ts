@@ -45,16 +45,35 @@
     return parts.join("").replace(/\s+/g, " ").trim();
   }
 
-  function needsTranslation(source: string, element: HTMLElement): boolean {
+  function needsTranslation(source: string, element: HTMLElement, target: BrowserTranslationTarget): boolean {
     if (source.length < 2) return false;
     const letters = source.match(/\p{L}/gu);
     if (!letters) return false;
-    // For pages without language tags, kana distinguishes Japanese text from
-    // Chinese. A Japanese lang tag also covers short kanji-only headings.
-    const language = element.closest("[lang]")?.getAttribute("lang") ?? "";
-    if (/^ja(?:-|$)/i.test(language) || /[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(source)) return true;
+
+    // Use local language metadata and script evidence together so a page's
+    // language tag doesn't discard foreign-language quotes in its body.
+    const tag = (element.closest("[lang]")?.getAttribute("lang") ?? "").trim().toLowerCase();
+    const language = tag.split("-")[0];
+    const kana = /[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(source);
+    const hangul = /\p{Script=Hangul}/u.test(source);
     const han = source.match(/\p{Script=Han}/gu)?.length ?? 0;
-    return han * 2 <= letters.length;
+    const chinese = han * 2 > letters.length && !kana && !hangul && language !== "ja" && language !== "ko";
+    const traditional = /^zh-(?:hant|tw|hk|mo)(?:-|$)/.test(tag);
+
+    switch (target) {
+      case "zh-CN":
+        return !chinese || traditional;
+      case "zh-TW":
+        return !chinese || !traditional;
+      case "ja":
+        return !kana && !(language === "ja" && han > 0);
+      case "ko":
+        return !hangul;
+      case "en": {
+        const latin = source.match(/\p{Script=Latin}/gu)?.length ?? 0;
+        return language !== "en" || latin * 2 <= letters.length;
+      }
+    }
   }
 
   function contentRoots(): Element[] {
@@ -84,7 +103,10 @@
     private port: chrome.runtime.Port | null = null;
     private nextId = 0;
 
-    constructor(private readonly maxSourceLength: number) {}
+    constructor(
+      private readonly maxSourceLength: number,
+      private readonly targetLanguage: BrowserTranslationTarget,
+    ) {}
 
     start(): void {
       this.mutations.observe(document.documentElement, {
@@ -181,7 +203,7 @@
       if (!this.inScope(element)) return;
       const previous = this.paragraphs.get(element);
       const source = readSource(element);
-      if (source.length > this.maxSourceLength || !needsTranslation(source, element)) {
+      if (source.length > this.maxSourceLength || !needsTranslation(source, element, this.targetLanguage)) {
         if (previous) this.remove(element, previous);
         return;
       }
@@ -243,7 +265,7 @@
         const id = this.nextId++;
         paragraph.pending = id;
         this.requests.set(id, element);
-        if (!this.send({ type: "translate", id, text: paragraph.source })) {
+        if (!this.send({ type: "translate", id, text: paragraph.source, targetLanguage: this.targetLanguage })) {
           this.receive({ id, error: "无法连接扩展服务。" }, false);
         }
       }
@@ -267,7 +289,7 @@
     private showResult(element: HTMLElement, paragraph: Paragraph, result: PageTranslationResult): void {
       const output = document.createElement("span");
       output.dataset.transformagentTranslation = "";
-      output.lang = "zh-CN";
+      output.lang = this.targetLanguage;
       output.dir = "ltr";
       output.translate = false;
       Object.assign(output.style, {
@@ -281,6 +303,7 @@
       } else {
         const retry = document.createElement("button");
         retry.type = "button";
+        retry.lang = "zh-CN";
         retry.textContent = "翻译失败 · 重试";
         retry.title = result.error;
         retry.addEventListener("click", (event) => {
@@ -310,10 +333,10 @@
       status = "off";
     } else if (!command.hasKey) {
       status = "needs-key";
-    } else if (globalThis.transformAgentSelection?.open(command.maxSourceLength)) {
+    } else if (globalThis.transformAgentSelection?.open(command.maxSourceLength, command.targetLanguage)) {
       status = "selection";
     } else {
-      page = new PageTranslation(command.maxSourceLength);
+      page = new PageTranslation(command.maxSourceLength, command.targetLanguage);
       page.start();
       status = "on";
     }

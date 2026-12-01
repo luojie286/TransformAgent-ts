@@ -7,6 +7,7 @@ import { chromium } from "playwright";
 const extension = fileURLToPath(new URL("../../dist/browser-extension", import.meta.url));
 const translated = "[data-transformagent-translation]";
 const selectedWord = "paragraph";
+const chineseSource = "这段文字已经是简体中文。";
 const messages = {
   lead: "Read the original release notes.",
   failure: "This paragraph can be retried.",
@@ -21,7 +22,7 @@ const html = [
   "<nav><p>Navigation tools</p></nav>",
   '<main lang="en">',
   '<p id="lead">Read the original <a href="/notes">release notes</a>.<span style="display:none">Hidden text</span></p>',
-  '<p id="chinese" lang="zh-CN">这段文字已经是简体中文。</p>',
+  '<p id="chinese" lang="zh-CN">' + chineseSource + "</p>",
   '<form><p>Account preferences</p><input type="password" name="example"></form>',
   '<div id="editable" contenteditable>Draft text in an editable area.</div>',
   '<p id="failure">' + messages.failure + "</p>",
@@ -62,10 +63,12 @@ try {
     const request = route.request();
     const body = request.postDataJSON();
     const source = body.messages.find(({ role }) => role === "user").content;
+    const instruction = body.messages.find(({ role }) => role === "system").content;
     calls.push({
       source,
       model: body.model,
       method: request.method(),
+      target: /^Translate the source into natural ([^.]+)\./.exec(instruction)?.[1],
       // Record only a boolean so the fixture key is never exposed by logs.
       hasAuthorization: request.headers()["authorization"] === "Bearer browser-fixture-key",
     });
@@ -166,12 +169,13 @@ try {
             port.onMessage.addListener(({ id, error }) => {
               if (typeof error !== "string" || !error) return;
               replies.push(id);
-              if (replies.length !== 2) return;
+              if (replies.length !== 3) return;
               clearTimeout(timeout);
               resolve(replies.sort());
             });
-            port.postMessage({ type: "translate", id: 1, text: "   " });
-            port.postMessage({ type: "translate", id: 2, text: "x".repeat(6001) });
+            port.postMessage({ type: "translate", id: 1, text: "   ", targetLanguage: "zh-CN" });
+            port.postMessage({ type: "translate", id: 2, text: "x".repeat(6001), targetLanguage: "zh-CN" });
+            port.postMessage({ type: "translate", id: 3, text: "Unexpected target", targetLanguage: "unknown" });
           });
         } finally {
           port.disconnect();
@@ -180,7 +184,7 @@ try {
     });
     return result.result;
   }, tabId);
-  assert.deepEqual(invalidJobReplies, [1, 2], "invalid jobs with IDs must release both request slots");
+  assert.deepEqual(invalidJobReplies, [1, 2, 3], "invalid jobs with IDs must receive clear failures");
 
   await page.locator("#below").scrollIntoViewIfNeeded();
   await waitForText(translationAt("below"), resultFor(messages.below));
@@ -244,6 +248,63 @@ try {
   await selectionDialog.getByRole("button", { name: "关闭" }).click();
   await selectionDialog.waitFor({ state: "detached", timeout: 12_000 });
   assert.equal(calls.length, beforeEditable);
+  assert.ok(calls.every(({ target }) => target === "Simplified Chinese"));
+
+  async function saveLanguage(code) {
+    const preferences = await context.newPage();
+    await preferences.goto("chrome-extension://" + extensionId + "/browser/options.html");
+    const picker = preferences.getByLabel("目标语种");
+    await picker.selectOption(code);
+    assert.equal(await preferences.locator("#api-key").inputValue(), "");
+    await preferences.locator("#save-btn").click();
+    await waitForText(preferences.locator("#status"), "已保存翻译设置。");
+    await preferences.reload();
+    await waitForText(preferences.locator("#status"), "已保存 API 密钥。");
+    assert.equal(await picker.inputValue(), code);
+    await preferences.close();
+  }
+
+  await page.evaluate(() => {
+    window.getSelection()?.removeAllRanges();
+    document.activeElement?.blur();
+  });
+  await saveLanguage("ja");
+  const beforeJapanese = calls.length;
+  await toggle();
+  await waitForText(translationAt("chinese"), resultFor(chineseSource));
+  assert.equal(await translationAt("chinese").getAttribute("lang"), "ja");
+
+  await saveLanguage("en");
+  const laterSource = "A paragraph loaded after the language setting was changed.";
+  await page.evaluate((source) => {
+    const element = document.createElement("p");
+    element.id = "language-later";
+    element.textContent = source;
+    document.querySelector("main").prepend(element);
+    window.scrollTo(0, 0);
+  }, laterSource);
+  await waitForText(translationAt("language-later"), resultFor(laterSource));
+  assert.ok(calls.slice(beforeJapanese).every(({ target }) => target === "Japanese"));
+  await toggle();
+  await page.locator(translated).first().waitFor({ state: "detached", timeout: 12_000 });
+
+  const beforeEnglish = calls.length;
+  await toggle();
+  await waitForText(translationAt("chinese"), resultFor(chineseSource));
+  assert.equal(await translationAt("chinese").getAttribute("lang"), "en");
+  assert.deepEqual(calls.slice(beforeEnglish).map(({ target, source }) => [target, source]), [["English", chineseSource]]);
+  await toggle();
+  await page.locator(translated).first().waitFor({ state: "detached", timeout: 12_000 });
+
+  const chineseSelection = "简体中文";
+  await selectText("#chinese", chineseSelection);
+  await toggle();
+  await waitForText(selectionStatus, resultFor(chineseSelection));
+  assert.equal(await selectionStatus.getAttribute("lang"), "en");
+  assert.equal(calls.at(-1).target, "English");
+  assert.equal(calls.at(-1).source, chineseSelection);
+  await page.keyboard.press("Escape");
+  await selectionDialog.waitFor({ state: "detached", timeout: 12_000 });
 
   assert.ok(calls.every(({ method, model, hasAuthorization }) =>
     method === "POST" && model === "deepseek-flash" && hasAuthorization));

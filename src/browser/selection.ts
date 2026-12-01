@@ -89,7 +89,10 @@
     private readonly previousFocus = document.activeElement;
     private port: chrome.runtime.Port | null = null;
 
-    constructor(private readonly snapshot: Snapshot) {
+    constructor(
+      private readonly snapshot: Snapshot,
+      private readonly targetLanguage: BrowserTranslationTarget,
+    ) {
       this.host.dataset.transformagentSelection = "";
       this.host.translate = false;
       const shadow = this.host.attachShadow({ mode: "open" });
@@ -175,7 +178,8 @@
       this.host.style.top = `${Math.min(maxTop, Math.max(GAP, top))}px`;
     };
 
-    private show(text: string, canRetry = false): void {
+    private show(text: string, canRetry = false, language: BrowserTranslationTarget = "zh-CN"): void {
+      this.output.lang = language;
       this.output.textContent = text;
       this.retry.hidden = !canRetry;
       this.place();
@@ -195,7 +199,7 @@
         port.onMessage.addListener((result: PageTranslationResult) => {
           if (this.port !== port || result.id !== 0) return;
           this.disconnect();
-          if ("translation" in result) this.show(result.translation);
+          if ("translation" in result) this.show(result.translation, false, this.targetLanguage);
           else this.show(result.error, true);
         });
         port.onDisconnect.addListener(() => {
@@ -204,7 +208,9 @@
           this.port = null;
           this.show("翻译连接已断开。", true);
         });
-        const job: PageTranslationJob = { type: "translate", id: 0, text: this.snapshot.text };
+        const job: PageTranslationJob = {
+          type: "translate", id: 0, text: this.snapshot.text, targetLanguage: this.targetLanguage,
+        };
         port.postMessage(job);
       } catch {
         this.disconnect();
@@ -214,10 +220,10 @@
   }
 
   globalThis.transformAgentSelection = {
-    open(maxLength) {
+    open(maxLength, targetLanguage) {
       const snapshot = readSelection(maxLength);
       if (!snapshot) return false;
-      panel = new SelectionPanel(snapshot);
+      panel = new SelectionPanel(snapshot, targetLanguage);
       return true;
     },
     close: closePanel,
