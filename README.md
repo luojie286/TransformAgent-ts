@@ -4,6 +4,17 @@ Windows 11 x64 屏幕翻译工具。默认按 `Ctrl+Alt+Shift+Y`，在光标所�
 
 右键托盘图标，打开 **快捷键设置** 即可修改，例如 `Ctrl+Shift+S`。用 `+` 分隔按键。支持 `Ctrl`、`Alt`、`Shift`、`Win`，以及字母、数字、`F1` 到 `F12`、`Space`、`Tab`、`Enter`。新的单普通键组合被 Windows 拒绝时，原快捷键继续可用。也可通过托盘菜单直接开始框选。
 
+## Chrome 和 Edge 网页翻译
+
+1. 执行 `npm ci` 和 `npm run build:browser`。
+2. 在 Chrome 的 `chrome://extensions` 或 Edge 的 `edge://extensions` 打开开发者模式，选择 **加载已解压的扩展程序**，打开 `dist/browser-extension`。
+3. 打开一篇外文网页，点击工具栏的 **TransformAgent 网页翻译**。首次使用时，在打开的设置页保存 DeepSeek API 密钥，然后回到原网页再次点击扩展图标。
+4. 阅读时，视口附近的正文会逐段显示简体中文译文。滚动或加载新内容后，扩展继续翻译。再次点击图标即可恢复原文。段落翻译失败时可就地重试。
+
+扩展使用 DeepSeek 官方接口和 `deepseek-flash`。密钥保存在当前浏览器的扩展设置中，网页正文在点击开启后按段发送给 DeepSeek。首版支持普通 HTTP(S) 页面的主文档。
+
+浏览器集成测试需要先执行 `npx playwright install chromium --no-shell`，再运行 `npm run test:browser`。测试使用合成网页和模拟翻译响应。
+
 ## 技术栈
 
 TypeScript 复刻自 Python/PySide6 版本，行为与界面保持一致：

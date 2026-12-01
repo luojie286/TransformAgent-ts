@@ -1,7 +1,7 @@
 {
   "name": "transformagent",
   "version": "0.1.0",
-  "description": "Screen-region translation for Windows",
+  "description": "Desktop capture and bilingual webpage translation",
   "private": true,
   "type": "module",
   "main": "out/main/app.js",
@@ -10,9 +10,11 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json && tsc -p tsconfig.renderer.json && node scripts/copy-static.mjs",
-    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.renderer.json --noEmit",
+    "build:browser": "tsc -p tsconfig.browser.json && node scripts/copy-browser-static.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.renderer.json --noEmit && tsc -p tsconfig.browser.json --noEmit",
     "start": "npm run build && electron .",
     "test": "vitest run",
+    "test:browser": "npm run build:browser && node tests/browser/page-translation.mjs",
     "test:desktop": "npm run build && electron tests/desktop/hotkey-dialog.mjs",
     "prepare-models": "node scripts/prepare-models.ts",
     "dist": "npm run build && node scripts/prepare-models.ts && electron-builder --win"
@@ -23,9 +25,11 @@
     "ppu-paddle-ocr": "^6.7.1"
   },
   "devDependencies": {
+    "@types/chrome": "^0.3.9",
     "@types/node": "^24.0.0",
     "electron": "^45.5.0",
     "electron-builder": "^26.18.0",
+    "playwright": "^1.65.1",
     "typescript": "^7.0.2",
     "vitest": "^5.1.2"
   }
