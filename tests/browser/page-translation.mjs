@@ -1,0 +1,210 @@
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import { createServer } from "node:http";
+import { fileURLToPath } from "node:url";
+import { chromium } from "playwright";
+
+const extension = fileURLToPath(new URL("../../dist/browser-extension", import.meta.url));
+const translated = "[data-transformagent-translation]";
+const messages = {
+  lead: "Read the original release notes.",
+  failure: "This paragraph can be retried.",
+  whitespace: "This empty response can be retried.",
+  below: "This paragraph starts below the viewport.",
+  changed: "This paragraph was updated.",
+  appended: "This paragraph was added.",
+};
+const html = [
+  "<!doctype html>",
+  '<meta charset="utf-8">',
+  "<nav><p>Navigation tools</p></nav>",
+  '<main lang="en">',
+  '<p id="lead">Read the original <a href="/notes">release notes</a>.<span style="display:none">Hidden text</span></p>',
+  '<p id="chinese" lang="zh-CN">这段文字已经是简体中文。</p>',
+  '<form><p>Account preferences</p><input name="example"></form>',
+  '<p id="failure">' + messages.failure + "</p>",
+  '<p id="whitespace">' + messages.whitespace + "</p>",
+  '<div style="height:1800px"></div>',
+  '<p id="below">' + messages.below + "</p>",
+  "</main>",
+].join("\n");
+
+const server = createServer((request, response) => {
+  response.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+  response.end(html);
+});
+async function waitForText(locator, text) {
+  await locator.filter({ hasText: text }).waitFor({ timeout: 12_000 });
+  assert.equal(await locator.textContent(), text);
+}
+
+let context;
+try {
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  context = await chromium.launchPersistentContext("", {
+    channel: "chromium",
+    headless: true,
+    args: [
+      "--enable-unsafe-extension-debugging",
+      "--disable-extensions-except=" + extension,
+      "--load-extension=" + extension,
+    ],
+  });
+  const worker = context.serviceWorkers()[0] ??
+    await context.waitForEvent("serviceworker", { timeout: 10_000 });
+  const extensionId = new URL(worker.url()).host;
+
+  const calls = [];
+  await context.route("https://api.deepseek.com/**", async (route) => {
+    const request = route.request();
+    const body = request.postDataJSON();
+    const source = body.messages.find(({ role }) => role === "user").content;
+    calls.push({
+      source,
+      model: body.model,
+      method: request.method(),
+      // Record only a boolean so the fixture key is never exposed by logs.
+      hasAuthorization: request.headers()["authorization"] === "Bearer browser-fixture-key",
+    });
+    const attempt = calls.filter((item) => item.source === source).length;
+    if (source === messages.failure && attempt === 1) {
+      await route.fulfill({ status: 429 });
+      return;
+    }
+    if (source === messages.whitespace && attempt === 1) {
+      const blank = { choices: [{ delta: { content: "  \t" } }] };
+      await route.fulfill({
+        status: 200,
+        contentType: "text/event-stream",
+        body: "data: " + JSON.stringify(blank) + "\n\ndata: [DONE]\n\n",
+      });
+      return;
+    }
+    // Markup in a model output must appear as text.
+    const payload = { choices: [{ delta: { content: "译文 <b>" + source + "</b>" } }] };
+    await route.fulfill({
+      status: 200,
+      contentType: "text/event-stream",
+      body: "data: " + JSON.stringify(payload) + "\n\ndata: [DONE]\n\n",
+    });
+  });
+  const page = await context.newPage();
+  await page.goto("http://127.0.0.1:" + server.address().port);
+  const browserSession = await context.browser().newBrowserCDPSession();
+  const { targetInfos } = await browserSession.send("Target.getTargets", { filter: [{ type: "tab" }] });
+  const tab = targetInfos.find(({ url }) => url === page.url());
+  assert.ok(tab, "the synthetic page has a browser tab target");
+  const toggle = () => browserSession.send("Extensions.triggerAction", { id: extensionId, targetId: tab.targetId });
+
+  const settingsOpened = context.waitForEvent("page", { timeout: 10_000 });
+  await toggle();
+  const options = await settingsOpened;
+  await options.waitForURL("chrome-extension://" + extensionId + "/browser/options.html");
+  assert.equal(calls.length, 0);
+  await options.locator("#api-key").fill("browser-fixture-key");
+  await options.locator("#save-btn").click();
+  await waitForText(options.locator("#status"), "已保存 API 密钥。");
+  assert.equal(await options.locator("#api-key").inputValue(), "");
+  await options.close();
+
+  await toggle();
+  const translationAt = (id) => page.locator("#" + id + " > " + translated);
+  const resultFor = (source) => "译文 <b>" + source + "</b>";
+  await waitForText(translationAt("lead"), resultFor(messages.lead));
+  assert.equal(await translationAt("lead").locator("b").count(), 0);
+  assert.equal(await page.locator("#lead a").getAttribute("href"), "/notes");
+
+  // Exercise both the trusted worker and the extension's actual isolated
+  // content world. Return a boolean so the saved value never leaves either.
+  assert.equal(await worker.evaluate(async () => {
+    const settings = await chrome.storage.local.get("deepSeekApiKey");
+    return typeof settings.deepSeekApiKey === "string";
+  }), true, "trusted worker can read the saved key");
+  const tabId = await worker.evaluate(async (url) =>
+    (await chrome.tabs.query({})).find((candidate) => candidate.url === url)?.id, page.url());
+  assert.ok(Number.isInteger(tabId), "the extension has access to the synthetic tab");
+  const readableInIsolatedWorld = await worker.evaluate(async (tabId) => {
+    const [result] = await chrome.scripting.executeScript({
+      target: { tabId },
+      func: async () => {
+        try {
+          const settings = await chrome.storage.local.get("deepSeekApiKey");
+          return typeof settings.deepSeekApiKey === "string";
+        } catch {
+          return false;
+        }
+      },
+    });
+    return result.result;
+  }, tabId);
+  assert.equal(readableInIsolatedWorld, false, "content script cannot read the saved key");
+
+  const retry = translationAt("failure").getByRole("button", { name: "翻译失败 · 重试" });
+  const whitespaceRetry = translationAt("whitespace").getByRole("button", { name: "翻译失败 · 重试" });
+  await retry.waitFor({ timeout: 12_000 });
+  await whitespaceRetry.waitFor({ timeout: 12_000 });
+  assert.match(await whitespaceRetry.getAttribute("title"), /没有返回译文/);
+  assert.deepEqual(calls.map(({ source }) => source).sort(),
+    [messages.failure, messages.lead, messages.whitespace].sort());
+  await retry.click();
+  await waitForText(translationAt("failure"), resultFor(messages.failure));
+  await whitespaceRetry.click();
+  await waitForText(translationAt("whitespace"), resultFor(messages.whitespace));
+
+  const invalidJobReplies = await worker.evaluate(async (tabId) => {
+    const [result] = await chrome.scripting.executeScript({
+      target: { tabId },
+      func: async () => {
+        const port = chrome.runtime.connect({ name: "page-translation" });
+        const replies = [];
+        try {
+          return await new Promise((resolve) => {
+            const timeout = setTimeout(() => resolve(replies), 3000);
+            port.onMessage.addListener(({ id, error }) => {
+              if (typeof error !== "string" || !error) return;
+              replies.push(id);
+              if (replies.length !== 2) return;
+              clearTimeout(timeout);
+              resolve(replies.sort());
+            });
+            port.postMessage({ type: "translate", id: 1, text: "   " });
+            port.postMessage({ type: "translate", id: 2, text: "x".repeat(6001) });
+          });
+        } finally {
+          port.disconnect();
+        }
+      },
+    });
+    return result.result;
+  }, tabId);
+  assert.deepEqual(invalidJobReplies, [1, 2], "invalid jobs with IDs must release both request slots");
+
+  await page.locator("#below").scrollIntoViewIfNeeded();
+  await waitForText(translationAt("below"), resultFor(messages.below));
+  await page.evaluate(({ changed, appended }) => {
+    document.querySelector("#lead").textContent = changed;
+    const paragraph = document.createElement("p");
+    paragraph.id = "appended";
+    paragraph.textContent = appended;
+    document.querySelector("main").prepend(paragraph);
+    window.scrollTo(0, 0);
+  }, messages);
+  await waitForText(translationAt("lead"), resultFor(messages.changed));
+  await waitForText(translationAt("appended"), resultFor(messages.appended));
+  assert.equal(await page.locator("nav " + translated + ", form " + translated + ", #chinese " + translated).count(), 0);
+
+  await page.evaluate(() => document.body.append(document.querySelector("#below")));
+  await translationAt("below").waitFor({ state: "detached", timeout: 12_000 });
+
+  await toggle();
+  await page.locator(translated).first().waitFor({ state: "detached", timeout: 12_000 });
+  assert.equal(await page.locator("#lead").textContent(), messages.changed);
+  assert.equal(await page.locator("#below").textContent(), messages.below);
+  assert.ok(calls.every(({ method, model, hasAuthorization }) =>
+    method === "POST" && model === "deepseek-flash" && hasAuthorization));
+  console.log("Chromium extension integration passed");
+} finally {
+  await context?.close();
+  await new Promise((resolve) => server.close(resolve));
+}

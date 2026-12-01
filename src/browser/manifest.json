@@ -1,0 +1,17 @@
+{
+  "manifest_version": 3,
+  "name": "TransformAgent 网页翻译",
+  "version": "0.1.0",
+  "minimum_chrome_version": "140",
+  "description": "在网页正文段落下方显示简体中文译文。",
+  "background": {
+    "service_worker": "browser/background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "TransformAgent 网页翻译"
+  },
+  "options_page": "browser/options.html",
+  "permissions": ["activeTab", "scripting", "storage"],
+  "host_permissions": ["https://api.deepseek.com/*"]
+}

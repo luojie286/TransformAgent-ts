@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>TransformAgent 网页翻译 · 设置</title>
+    <link rel="stylesheet" href="options.css" />
+  </head>
+  <body>
+    <main class="card">
+      <h1>TransformAgent 网页翻译</h1>
+      <p class="hint">
+        点击浏览器工具栏图标，简体中文译文就会显示在对应的原文下方。
+        扩展将正文的段落文本发送给 DeepSeek。密钥保存在此浏览器的本地扩展设置中。
+      </p>
+
+      <form id="options-form">
+        <label class="field-label" for="api-key">DeepSeek API 密钥</label>
+        <input
+          class="field-input"
+          id="api-key"
+          name="apiKey"
+          type="password"
+          autocomplete="off"
+          spellcheck="false"
+          required
+        />
+
+        <div class="actions">
+          <button type="submit" id="save-btn" class="btn btn-primary" disabled>保存</button>
+          <button type="button" id="delete-btn" class="btn btn-danger" disabled>删除密钥</button>
+        </div>
+
+        <p id="status" class="status" role="status" aria-live="polite"></p>
+      </form>
+    </main>
+
+    <script type="module" src="options.js"></script>
+  </body>
+</html>

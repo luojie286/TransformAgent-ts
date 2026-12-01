@@ -1,0 +1,322 @@
+// Chrome injects this file as a classic script. Keep its declarations inside
+// the closure because the toolbar can inject it into the same document again.
+(() => {
+  const scope = globalThis as typeof globalThis & { transformAgentPageInstalled?: boolean };
+  if (scope.transformAgentPageInstalled) return;
+  scope.transformAgentPageInstalled = true;
+
+  const BLOCKS = "p,h1,h2,h3,h4,h5,h6,li,blockquote,figcaption,[role='paragraph']";
+  const MAIN = "main,[role='main'],article";
+  const EXCLUDED = [
+    "nav", "aside", "footer", "[role='navigation']", "[role='menu']", "[role='dialog']",
+    "form", "button", "input", "textarea", "select", "pre", "script", "style", "template",
+    "[contenteditable]:not([contenteditable='false'])", "[translate='no']", "[hidden]", "[aria-hidden='true']",
+  ].join(",");
+  const EXCLUDED_BLOCKS = `${EXCLUDED},a`;
+  const MAX_CONCURRENT = 2;
+
+  interface Paragraph {
+    source: string;
+    nearby: boolean;
+    pending: number | null;
+    output: HTMLSpanElement | null;
+  }
+
+  function readSource(element: HTMLElement): string {
+    const header = element.closest("header");
+    if (!element.matches(BLOCKS) || element.closest(EXCLUDED_BLOCKS) || element.querySelector(BLOCKS) ||
+        (header && !header.closest(MAIN))) return "";
+
+    const walker = document.createTreeWalker(element, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
+      acceptNode(node) {
+        if (node instanceof Element) {
+          if (node.matches(EXCLUDED)) return NodeFilter.FILTER_REJECT;
+          const style = getComputedStyle(node);
+          if (style.display === "none" || style.visibility !== "visible") return NodeFilter.FILTER_REJECT;
+          if (node.tagName !== "BR") return NodeFilter.FILTER_SKIP;
+        }
+        return NodeFilter.FILTER_ACCEPT;
+      },
+    });
+    const parts: string[] = [];
+    while (walker.nextNode()) {
+      parts.push(walker.currentNode.nodeType === Node.TEXT_NODE ? walker.currentNode.nodeValue ?? "" : " ");
+    }
+    return parts.join("").replace(/\s+/g, " ").trim();
+  }
+
+  function needsTranslation(source: string, element: HTMLElement): boolean {
+    if (source.length < 2) return false;
+    const letters = source.match(/\p{L}/gu);
+    if (!letters) return false;
+    // For pages without language tags, kana distinguishes Japanese text from
+    // Chinese. A Japanese lang tag also covers short kanji-only headings.
+    const language = element.closest("[lang]")?.getAttribute("lang") ?? "";
+    if (/^ja(?:-|$)/i.test(language) || /[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(source)) return true;
+    const han = source.match(/\p{Script=Han}/gu)?.length ?? 0;
+    return han * 2 <= letters.length;
+  }
+
+  function contentRoots(): Element[] {
+    const main = document.querySelector("main,[role='main']");
+    if (main) return [main];
+    const articles = Array.from(document.querySelectorAll("article"));
+    if (articles.length) return articles;
+    return document.body ? [document.body] : [];
+  }
+
+  class PageTranslation {
+    private readonly paragraphs = new Map<HTMLElement, Paragraph>();
+    private readonly requests = new Map<number, HTMLElement>();
+    private readonly outputs = new WeakSet<Node>();
+    private readonly dirtyBlocks = new Set<HTMLElement>();
+    private readonly dirtySubtrees = new Set<Element>();
+    private roots: Element[] = [];
+    private readonly intersection = new IntersectionObserver((entries) => {
+      for (const entry of entries) {
+        const paragraph = this.paragraphs.get(entry.target as HTMLElement);
+        if (paragraph) paragraph.nearby = entry.isIntersecting;
+      }
+      this.translateNearby();
+    }, { rootMargin: "240px 0px" });
+    private readonly mutations = new MutationObserver((records) => this.invalidate(records));
+    private timer: number | undefined;
+    private port: chrome.runtime.Port | null = null;
+    private nextId = 0;
+
+    constructor(private readonly maxSourceLength: number) {}
+
+    start(): void {
+      this.mutations.observe(document.documentElement, {
+        subtree: true,
+        childList: true,
+        characterData: true,
+        attributes: true,
+        attributeFilter: ["hidden", "aria-hidden", "contenteditable", "translate", "lang", "role", "style", "class"],
+      });
+      this.scan();
+    }
+
+    stop(): void {
+      clearTimeout(this.timer);
+      this.mutations.disconnect();
+      this.intersection.disconnect();
+      const port = this.port;
+      this.port = null;
+      port?.disconnect();
+      for (const paragraph of this.paragraphs.values()) paragraph.output?.remove();
+      this.requests.clear();
+      this.paragraphs.clear();
+      this.dirtyBlocks.clear();
+      this.dirtySubtrees.clear();
+    }
+
+    private invalidate(records: MutationRecord[]): void {
+      for (const { type, target, addedNodes, removedNodes } of records) {
+        const added = Array.from(addedNodes).filter((node) => !this.outputs.has(node));
+        // Our own output insertions leave the source unchanged.
+        if (type === "childList" && added.length === 0 && removedNodes.length === 0) continue;
+        const element = target instanceof Element ? target : target.parentElement;
+        if (!element) continue;
+
+        // A changed descendant can affect the text or eligibility of its
+        // enclosing block, including when an inner paragraph was removed.
+        let block = element.closest<HTMLElement>(BLOCKS);
+        while (block) {
+          this.dirtyBlocks.add(block);
+          block = block.parentElement?.closest<HTMLElement>(BLOCKS) ?? null;
+        }
+        if (type === "attributes") {
+          this.dirtySubtrees.add(element);
+          // A role change can make a tracked element stop matching BLOCKS.
+          if (element instanceof HTMLElement && this.paragraphs.has(element)) this.dirtyBlocks.add(element);
+        }
+        for (const node of added) {
+          if (node instanceof Element) this.dirtySubtrees.add(node);
+        }
+        this.scheduleScan();
+      }
+    }
+
+    private scheduleScan(changedBlock?: HTMLElement): void {
+      if (changedBlock) this.dirtyBlocks.add(changedBlock);
+      if (this.timer !== undefined) return;
+      this.timer = window.setTimeout(() => {
+        this.timer = undefined;
+        this.scan();
+      }, 120);
+    }
+
+    private scan(): void {
+      const roots = contentRoots();
+      if (roots.length !== this.roots.length || roots.some((root, index) => root !== this.roots[index])) {
+        // Full discovery is needed when the site replaces its main content.
+        this.roots = roots;
+        for (const root of roots) this.dirtySubtrees.add(root);
+      }
+
+      for (const [element, paragraph] of this.paragraphs) {
+        if (!this.inScope(element)) this.remove(element, paragraph);
+      }
+      for (const dirty of this.dirtySubtrees) {
+        if (!dirty.isConnected) continue;
+        for (const root of this.roots) {
+          const subtree = root.contains(dirty) ? dirty : dirty.contains(root) ? root : null;
+          if (!subtree) continue;
+          if (subtree.matches(BLOCKS)) this.dirtyBlocks.add(subtree as HTMLElement);
+          for (const block of subtree.querySelectorAll<HTMLElement>(BLOCKS)) this.dirtyBlocks.add(block);
+        }
+      }
+      this.dirtySubtrees.clear();
+      for (const block of this.dirtyBlocks) this.refreshBlock(block);
+      this.dirtyBlocks.clear();
+      this.translateNearby();
+    }
+
+    private inScope(element: Element): boolean {
+      return element.isConnected && this.roots.some((root) => root.contains(element));
+    }
+
+    private refreshBlock(element: HTMLElement): void {
+      if (!this.inScope(element)) return;
+      const previous = this.paragraphs.get(element);
+      const source = readSource(element);
+      if (source.length > this.maxSourceLength || !needsTranslation(source, element)) {
+        if (previous) this.remove(element, previous);
+        return;
+      }
+
+      if (previous?.source === source) {
+        if (previous.output && previous.output.parentNode !== element) element.append(previous.output);
+        return;
+      }
+
+      // Recycled SPA nodes can still have a request for their old text.
+      if (previous) this.remove(element, previous);
+      this.paragraphs.set(element, { source, nearby: false, pending: null, output: null });
+      this.intersection.observe(element);
+    }
+
+    private remove(element: HTMLElement, paragraph: Paragraph): void {
+      this.intersection.unobserve(element);
+      paragraph.output?.remove();
+      if (paragraph.pending !== null) {
+        this.requests.delete(paragraph.pending);
+        this.send({ type: "cancel", id: paragraph.pending });
+      }
+      this.paragraphs.delete(element);
+    }
+
+    private send(message: PageTranslationJob): boolean {
+      try {
+        if (!this.port) {
+          if (message.type === "cancel") return false;
+          const port = chrome.runtime.connect({ name: "page-translation" });
+          this.port = port;
+          port.onMessage.addListener((result: PageTranslationResult) => this.receive(result));
+          port.onDisconnect.addListener(() => {
+            void chrome.runtime.lastError;
+            if (this.port !== port) return;
+            this.port = null;
+            for (const id of Array.from(this.requests.keys())) {
+              this.receive({ id, error: "翻译连接已断开。" }, false);
+            }
+          });
+        }
+        this.port.postMessage(message);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+
+    private translateNearby(): void {
+      for (const [element, paragraph] of this.paragraphs) {
+        if (this.requests.size >= MAX_CONCURRENT) return;
+        if (!paragraph.nearby || paragraph.pending !== null || paragraph.output ||
+            !this.inScope(element) || !element.getClientRects().length || getComputedStyle(element).visibility !== "visible") continue;
+        if (readSource(element) !== paragraph.source) {
+          this.scheduleScan(element);
+          continue;
+        }
+
+        const id = this.nextId++;
+        paragraph.pending = id;
+        this.requests.set(id, element);
+        if (!this.send({ type: "translate", id, text: paragraph.source })) {
+          this.receive({ id, error: "无法连接扩展服务。" }, false);
+        }
+      }
+    }
+
+    private receive(result: PageTranslationResult, continueQueue = true): void {
+      const element = this.requests.get(result.id);
+      if (!element) return;
+      this.requests.delete(result.id);
+      const paragraph = this.paragraphs.get(element);
+      if (paragraph?.pending !== result.id) return;
+      paragraph.pending = null;
+      if (this.inScope(element) && readSource(element) === paragraph.source) {
+        this.showResult(element, paragraph, result);
+      } else {
+        this.scheduleScan(element);
+      }
+      if (continueQueue) this.translateNearby();
+    }
+
+    private showResult(element: HTMLElement, paragraph: Paragraph, result: PageTranslationResult): void {
+      const output = document.createElement("span");
+      output.dataset.transformagentTranslation = "";
+      output.lang = "zh-CN";
+      output.dir = "ltr";
+      output.translate = false;
+      Object.assign(output.style, {
+        display: "block", marginBlockStart: "0.4em", paddingInlineStart: "0.6em",
+        borderInlineStart: "2px solid currentColor", fontSize: "0.94em", whiteSpace: "pre-wrap",
+      });
+      if ("translation" in result) {
+        // The response is model output. Inserting it as text preserves markup
+        // in the original and keeps generated HTML inert.
+        output.textContent = result.translation;
+      } else {
+        const retry = document.createElement("button");
+        retry.type = "button";
+        retry.textContent = "翻译失败 · 重试";
+        retry.title = result.error;
+        retry.addEventListener("click", (event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          output.remove();
+          paragraph.output = null;
+          this.translateNearby();
+        });
+        output.append(retry);
+      }
+      this.outputs.add(output);
+      paragraph.output = output;
+      element.append(output);
+    }
+  }
+
+  let page: PageTranslation | null = null;
+  chrome.runtime.onMessage.addListener((command: PageTranslationCommand, sender, respond) => {
+    if (sender.id !== chrome.runtime.id || command.type !== "toggle-page") return;
+    let status: PageTranslationStatus;
+    if (page) {
+      page.stop();
+      page = null;
+      status = "off";
+    } else if (!command.hasKey) {
+      status = "needs-key";
+    } else {
+      page = new PageTranslation(command.maxSourceLength);
+      page.start();
+      status = "on";
+    }
+    respond(status);
+  });
+  addEventListener("pagehide", () => {
+    page?.stop();
+    page = null;
+  });
+})();
