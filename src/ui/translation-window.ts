@@ -78,12 +78,12 @@ export class TranslationWindow {
     return this.window;
   }
 
-  open(display: Display, anchor: Rect, selectionSize: Size): void {
+  open(display: Display, anchor: Rect, selectionSize: Size, initialStatus = "正在识别…"): void {
     this.display = display;
     this.anchor = anchor;
     this.selectionSize = selectionSize;
     this.send("translation:open", undefined);
-    this.setStatus("正在识别…");
+    this.setStatus(initialStatus);
     this.fitToScreen();
     // WA_ShowWithoutActivating: show without stealing focus.
     this.window.showInactive();
