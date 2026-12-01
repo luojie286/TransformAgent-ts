@@ -256,7 +256,8 @@
           if (this.port !== port || result.id !== 0) return;
           this.disconnect();
           if ("translation" in result) this.show(result.translation, false, this.targetLanguage);
-          else this.show(result.error, true);
+          else if ("error" in result) this.show(result.error, true);
+          else this.show("所选文字已是目标语种。");
         });
         port.onDisconnect.addListener(() => {
           void chrome.runtime.lastError;

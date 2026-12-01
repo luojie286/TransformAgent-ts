@@ -10,7 +10,7 @@ const save = document.querySelector<HTMLButtonElement>("#save-btn")!;
 const remove = document.querySelector<HTMLButtonElement>("#delete-btn")!;
 const status = document.querySelector<HTMLParagraphElement>("#status")!;
 let hasKey = false;
-let storageBlocked = false;
+let settingsLoaded = false;
 
 for (const [code, { label }] of Object.entries(TRANSLATION_TARGETS)) {
   const option = new Option(label, code);
@@ -25,9 +25,10 @@ function setStatus(message: string, kind: "ok" | "err" | "" = ""): void {
 }
 
 function setBusy(busy: boolean): void {
-  save.disabled = busy || storageBlocked;
+  save.disabled = busy || !settingsLoaded;
   remove.disabled = save.disabled || !hasKey;
   language.disabled = save.disabled;
+  input.disabled = save.disabled;
 }
 
 async function initialize(): Promise<void> {
@@ -35,10 +36,10 @@ async function initialize(): Promise<void> {
     const settings = await readBrowserSettings();
     hasKey = Boolean(settings.key);
     language.value = settings.targetLanguage;
+    settingsLoaded = true;
     setStatus(hasKey ? "已保存 API 密钥。" : "请输入 DeepSeek API 密钥。");
   } catch (error) {
     if (error instanceof StorageProtectionError) {
-      storageBlocked = true;
       setStatus(error.message, "err");
     } else {
       setStatus("无法读取设置，请重新打开此页。", "err");
@@ -66,7 +67,8 @@ form.addEventListener("submit", async (event) => {
     await chrome.storage.local.set(values);
     if (key) hasKey = true;
     input.value = "";
-    setStatus(key ? "已保存 API 密钥。" : "已保存翻译设置。", "ok");
+    const message = key ? "已保存 API 密钥。" : "已保存翻译设置。";
+    setStatus(hasKey ? message : "已保存目标语种。请配置 DeepSeek API 密钥。", "ok");
   } catch {
     setStatus("保存失败，请重新打开此页后重试。", "err");
   } finally {

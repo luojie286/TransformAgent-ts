@@ -7,7 +7,7 @@
  * split across network chunks are handled.
  */
 
-import { DEFAULT_TRANSLATION_TARGET, TRANSLATION_TARGETS, type TranslationTarget } from "./translation-targets.js";
+import { DEFAULT_TRANSLATION_TARGET, isTranslationTarget, TRANSLATION_TARGETS, type TranslationTarget } from "./translation-targets.js";
 
 export const BAILIAN_ENDPOINT = "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions";
 export const DEEPSEEK_ENDPOINT = "https://api.deepseek.com/chat/completions";
@@ -132,7 +132,8 @@ export function requestPayload(
   options: { endpoint?: string | null; targetLanguage?: TranslationTarget } = {},
 ): Record<string, unknown> {
   const payload: Record<string, unknown> = { model, stream: true };
-  const { endpoint = null, targetLanguage = DEFAULT_TRANSLATION_TARGET } = options;
+  const { endpoint = null, targetLanguage: requestedTarget } = options;
+  const targetLanguage = isTranslationTarget(requestedTarget) ? requestedTarget : DEFAULT_TRANSLATION_TARGET;
   const languageName = TRANSLATION_TARGETS[targetLanguage].name;
   const direction = targetLanguage === DEFAULT_TRANSLATION_TARGET
     ? DIRECTION
@@ -156,7 +157,7 @@ export function requestPayload(
     let instruction = direction;
     if (endpoint !== null && DEEPSEEK_ENDPOINTS.has(endpoint) && knownTerms.size > 0) {
       const terms = JSON.stringify([...knownTerms.values()]);
-      instruction += ` Copy each of these technical terms verbatim into the Chinese translation: ${terms}.`;
+      instruction += ` Copy each of these technical terms verbatim into the translation: ${terms}.`;
     }
     payload["messages"] = [
       { role: "system", content: instruction },

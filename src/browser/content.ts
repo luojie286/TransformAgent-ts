@@ -14,12 +14,19 @@
   ].join(",");
   const EXCLUDED_BLOCKS = `${EXCLUDED},a`;
   const MAX_CONCURRENT = 2;
+  const LATIN = /\p{Script=Latin}/u;
+  const KANA = /[\p{Script=Hiragana}\p{Script=Katakana}]/u;
+  const HANGUL = /\p{Script=Hangul}/u;
+  const HAN = /\p{Script=Han}/u;
+  type ParagraphDecision = "skip" | "translate" | "detect-english";
 
   interface Paragraph {
     source: string;
     nearby: boolean;
     pending: number | null;
     output: HTMLSpanElement | null;
+    detectEnglish: boolean;
+    skipped: boolean;
   }
 
   function readSource(element: HTMLElement): string {
@@ -45,34 +52,46 @@
     return parts.join("").replace(/\s+/g, " ").trim();
   }
 
-  function needsTranslation(source: string, element: HTMLElement, target: BrowserTranslationTarget): boolean {
-    if (source.length < 2) return false;
+  function translationDecision(source: string, element: HTMLElement, target: BrowserTranslationTarget): ParagraphDecision {
+    if (source.length < 2) return "skip";
     const letters = source.match(/\p{L}/gu);
-    if (!letters) return false;
+    if (!letters) return "skip";
 
     // Use local language metadata and script evidence together so a page's
     // language tag doesn't discard foreign-language quotes in its body.
     const tag = (element.closest("[lang]")?.getAttribute("lang") ?? "").trim().toLowerCase();
     const language = tag.split("-")[0];
-    const kana = /[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(source);
-    const hangul = /\p{Script=Hangul}/u.test(source);
-    const han = source.match(/\p{Script=Han}/gu)?.length ?? 0;
-    const chinese = han * 2 > letters.length && !kana && !hangul && language !== "ja" && language !== "ko";
+    let latin = 0;
+    let kana = 0;
+    let hangul = 0;
+    let han = 0;
+    for (const letter of letters) {
+      if (LATIN.test(letter)) latin++;
+      else if (KANA.test(letter)) kana++;
+      else if (HANGUL.test(letter)) hangul++;
+      else if (HAN.test(letter)) han++;
+    }
+    const majority = (count: number) => count * 2 > letters.length;
+    const japanese = majority(kana) || (majority(kana + han) && (
+      language === "ja" || (language !== "zh" && kana >= 2 && kana * 4 >= letters.length)
+    ));
+    const korean = majority(hangul);
+    const chinese = majority(han) && !japanese && !korean && language !== "ko";
     const traditional = /^zh-(?:hant|tw|hk|mo)(?:-|$)/.test(tag);
 
     switch (target) {
       case "zh-CN":
-        return !chinese || traditional;
+        return chinese && !traditional ? "skip" : "translate";
       case "zh-TW":
-        return !chinese || !traditional;
+        return chinese && traditional ? "skip" : "translate";
       case "ja":
-        return !kana && !(language === "ja" && han > 0);
+        return japanese ? "skip" : "translate";
       case "ko":
-        return !hangul;
-      case "en": {
-        const latin = source.match(/\p{Script=Latin}/gu)?.length ?? 0;
-        return language !== "en" || latin * 2 <= letters.length;
-      }
+        return korean ? "skip" : "translate";
+      case "en":
+        if (!majority(latin)) return "translate";
+        if (language === "en") return "skip";
+        return !language || language === "und" ? "detect-english" : "translate";
     }
   }
 
@@ -203,19 +222,21 @@
       if (!this.inScope(element)) return;
       const previous = this.paragraphs.get(element);
       const source = readSource(element);
-      if (source.length > this.maxSourceLength || !needsTranslation(source, element, this.targetLanguage)) {
+      const decision = source.length > this.maxSourceLength ? "skip" : translationDecision(source, element, this.targetLanguage);
+      if (decision === "skip") {
         if (previous) this.remove(element, previous);
         return;
       }
 
-      if (previous?.source === source) {
+      const detectEnglish = decision === "detect-english";
+      if (previous?.source === source && previous.detectEnglish === detectEnglish) {
         if (previous.output && previous.output.parentNode !== element) element.append(previous.output);
         return;
       }
 
       // Recycled SPA nodes can still have a request for their old text.
       if (previous) this.remove(element, previous);
-      this.paragraphs.set(element, { source, nearby: false, pending: null, output: null });
+      this.paragraphs.set(element, { source, nearby: false, pending: null, output: null, detectEnglish, skipped: false });
       this.intersection.observe(element);
     }
 
@@ -255,7 +276,7 @@
     private translateNearby(): void {
       for (const [element, paragraph] of this.paragraphs) {
         if (this.requests.size >= MAX_CONCURRENT) return;
-        if (!paragraph.nearby || paragraph.pending !== null || paragraph.output ||
+        if (!paragraph.nearby || paragraph.pending !== null || paragraph.output || paragraph.skipped ||
             !this.inScope(element) || !element.getClientRects().length || getComputedStyle(element).visibility !== "visible") continue;
         if (readSource(element) !== paragraph.source) {
           this.scheduleScan(element);
@@ -265,7 +286,10 @@
         const id = this.nextId++;
         paragraph.pending = id;
         this.requests.set(id, element);
-        if (!this.send({ type: "translate", id, text: paragraph.source, targetLanguage: this.targetLanguage })) {
+        if (!this.send({
+          type: "translate", id, text: paragraph.source,
+          targetLanguage: this.targetLanguage, detectEnglish: paragraph.detectEnglish,
+        })) {
           this.receive({ id, error: "无法连接扩展服务。" }, false);
         }
       }
@@ -279,14 +303,15 @@
       if (paragraph?.pending !== result.id) return;
       paragraph.pending = null;
       if (this.inScope(element) && readSource(element) === paragraph.source) {
-        this.showResult(element, paragraph, result);
+        if ("skipped" in result) paragraph.skipped = true;
+        else this.showResult(element, paragraph, result);
       } else {
         this.scheduleScan(element);
       }
       if (continueQueue) this.translateNearby();
     }
 
-    private showResult(element: HTMLElement, paragraph: Paragraph, result: PageTranslationResult): void {
+    private showResult(element: HTMLElement, paragraph: Paragraph, result: PageTranslationOutcome): void {
       const output = document.createElement("span");
       output.dataset.transformagentTranslation = "";
       output.lang = this.targetLanguage;

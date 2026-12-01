@@ -11,6 +11,16 @@ function settingsError(error: unknown): string {
   return error instanceof StorageProtectionError ? error.message : "无法读取翻译设置。";
 }
 
+async function isEnglish(text: string): Promise<boolean> {
+  try {
+    const result = await chrome.i18n.detectLanguage(text);
+    const primary = result.languages[0];
+    return result.isReliable && primary?.language === "en" && primary.percentage >= 80;
+  } catch {
+    return false;
+  }
+}
+
 async function setAction(tabId: number, badge: string, title: string): Promise<void> {
   await Promise.all([
     chrome.action.setBadgeText({ tabId, text: badge }),
@@ -139,6 +149,14 @@ chrome.runtime.onConnect.addListener((port) => {
     const active: { request?: TranslationRequest } = {};
     pending.set(job.id, active);
     jobsByTab.set(tabId, tabJobCount + 1);
+    if (job.targetLanguage === "en" && job.detectEnglish === true) {
+      const detected = await isEnglish(job.text);
+      if (pending.get(job.id) !== active) return;
+      if (detected) {
+        finish({ id: job.id, skipped: true });
+        return;
+      }
+    }
     let key: string;
     try {
       key = await readApiKey();

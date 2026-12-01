@@ -15,9 +15,14 @@ declare var transformAgentSelection: {
 } | undefined;
 
 type PageTranslationJob =
-  | { type: "translate"; id: number; text: string; targetLanguage: BrowserTranslationTarget }
+  | {
+    type: "translate";
+    id: number;
+    text: string;
+    targetLanguage: BrowserTranslationTarget;
+    detectEnglish?: boolean;
+  }
   | { type: "cancel"; id: number };
 
-type PageTranslationResult =
-  | { id: number; translation: string }
-  | { id: number; error: string };
+type PageTranslationOutcome = { translation: string } | { error: string };
+type PageTranslationResult = { id: number } & (PageTranslationOutcome | { skipped: true });
