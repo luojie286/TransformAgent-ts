@@ -600,6 +600,7 @@ try {
     method === "POST" && model === "deepseek-flash" && hasAuthorization));
 
   // BFCache restore must preserve the enabled state and its translations.
+  await saveLanguage("en");
   const beforeBackForward = calls.length;
   const backForwardSource = "返回本页后继续阅读这段正文。";
   const waitForHistoryRestore = (count) => page.waitForFunction((expected) =>
