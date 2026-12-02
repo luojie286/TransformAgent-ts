@@ -6,7 +6,8 @@
   scope.transformAgentPageInstalled = true;
 
   const BLOCKS = "p,h1,h2,h3,h4,h5,h6,li,blockquote,figcaption,[role='paragraph']";
-  const MAIN = "main,[role='main'],article";
+  const MAIN_LANDMARK = "main,[role='main']";
+  const MAIN = `${MAIN_LANDMARK},article`;
   const EXCLUDED = [
     "nav", "aside", "footer", "[role='navigation']", "[role='menu']", "[role='dialog']",
     "form", "button", "input", "textarea", "select", "pre", "script", "style", "template",
@@ -60,8 +61,10 @@
   }
 
   function contentRoots(): Element[] {
-    const main = document.querySelector("main,[role='main']");
-    if (main) return [main];
+    // Single-page sites can keep multiple main landmarks mounted. The
+    // paragraph eligibility checks handle which landmark is visible.
+    const mains = Array.from(document.querySelectorAll(MAIN_LANDMARK));
+    if (mains.length) return mains;
     const articles = Array.from(document.querySelectorAll("article"));
     if (articles.length) return articles;
     return document.body ? [document.body] : [];
