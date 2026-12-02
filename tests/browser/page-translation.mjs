@@ -593,6 +593,68 @@ try {
   }, tabId);
   assert.deepEqual(limits, { lru: true, unitBudget: true, oversizedDropped: true });
 
+  await saveLanguage("zh-CN");
+  const listSources = {
+    "nested-parent": "Read the setup guide.",
+    "nested-child": "Install the package.",
+    "nested-leaf": "Choose a local directory.",
+    "wrapped-paragraph": "Review the defaults.",
+    "wrapped-child": "Keep the current setting.",
+    "trailing-parent": "Complete the check. Then restart the application.",
+    "trailing-child": "Verify the port is open.",
+  };
+  await page.evaluate(() => {
+    window.getSelection()?.removeAllRanges();
+    document.activeElement?.blur();
+    document.body.innerHTML = [
+      '<main lang="en"><ol>',
+      '<li id="nested-parent"><a href="/setup">Read the setup guide</a>.<span hidden>Hidden list draft</span>',
+      '<ul id="nested-list"><li id="nested-child">Install the package.',
+      '<ol id="deep-list"><li id="nested-leaf">Choose a local directory.</li></ol></li></ul></li>',
+      '<li id="wrapped-parent"><p id="wrapped-paragraph">Review the defaults.</p>',
+      '<ul><li id="wrapped-child">Keep the current setting.</li></ul></li>',
+      '<li id="trailing-parent">Complete the check.<ul><li id="trailing-child">Verify the port is open.</li></ul>',
+      'Then restart the application.</li></ol></main>',
+    ].join("");
+  });
+  const beforeNested = calls.length;
+  await toggle();
+  await translationAt("nested-parent").waitFor({ timeout: 12_000 });
+  for (const [id, source] of Object.entries(listSources)) {
+    await waitForText(translationAt(id), resultFor(source));
+  }
+  assert.equal(await translationAt("nested-parent").evaluate((output) => output.nextSibling?.id), "nested-list");
+  assert.equal(await translationAt("nested-child").evaluate((output) => output.nextSibling?.id), "deep-list");
+  assert.equal(await translationAt("wrapped-parent").count(), 0);
+  assert.equal(await translationAt("trailing-parent").evaluate((output) => output.previousSibling?.nodeValue),
+    "Then restart the application.");
+
+  const addedItem = "Download the latest archive.";
+  await page.locator("#nested-list").evaluate((list, source) => {
+    const additional = document.createElement("ol");
+    additional.id = "added-list";
+    const item = document.createElement("li");
+    item.id = "added-list-item";
+    item.textContent = source;
+    additional.append(item);
+    list.before(additional);
+  }, addedItem);
+  await waitForText(translationAt("added-list-item"), resultFor(addedItem));
+  assert.equal(await translationAt("nested-parent").evaluate((output) => output.nextSibling?.id), "added-list");
+  await stopPageTranslation();
+  assert.equal(await page.locator("#nested-parent > a").getAttribute("href"), "/setup");
+  assert.equal(await page.locator("#nested-parent > #nested-list > #nested-child > #deep-list > #nested-leaf").count(), 1);
+  assert.deepEqual(calls.slice(beforeNested).map(({ source }) => source).sort(),
+    [...Object.values(listSources), addedItem].sort());
+
+  const beforeCachedList = calls.length;
+  await toggle();
+  await waitForText(translationAt("nested-parent"), resultFor(listSources["nested-parent"]));
+  await waitForText(translationAt("added-list-item"), resultFor(addedItem));
+  assert.equal(await translationAt("nested-parent").evaluate((output) => output.nextSibling?.id), "added-list");
+  await stopPageTranslation();
+  assert.equal(calls.length, beforeCachedList);
+
   assert.ok(calls.every(({ method, model, hasAuthorization }) =>
     method === "POST" && model === "deepseek-flash" && hasAuthorization));
   console.log("Chromium extension integration passed");
