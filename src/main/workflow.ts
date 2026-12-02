@@ -28,6 +28,7 @@ import { openHotkeyDialog, openSettingsDialog } from "../ui/dialogs.js";
 import { SelectionOverlay } from "../ui/overlay.js";
 import { iconPath } from "../ui/paths.js";
 import { TranslationWindow, type CopyFormat } from "../ui/translation-window.js";
+import { SubtitleWorkflow } from "./subtitle-workflow.js";
 
 const SENTENCE_END = /[。！？!?]|\.(?=\s)/;
 
@@ -43,6 +44,7 @@ export interface WorkflowDeps {
 export class Workflow {
   private readonly settings: Settings;
   private readonly client: TranslationClient;
+  private readonly subtitles: SubtitleWorkflow;
   private readonly readClipboardText: () => Promise<string>;
   private readonly writeClipboardText: (text: string) => Promise<void>;
   private readonly captureScreen: typeof captureAtCursor;
@@ -73,6 +75,7 @@ export class Workflow {
         env: new WindowsEnvironment(),
       });
     this.client = deps.client ?? createDesktopTranslationClient();
+    this.subtitles = new SubtitleWorkflow(this.client, () => this.settings.config());
     this.readClipboardText = deps.readClipboardText ?? (() => clipboard.readText());
     this.writeClipboardText = deps.writeClipboardText ?? ((text) => clipboard.writeText(text));
     this.captureScreen = deps.captureScreen ?? captureAtCursor;
@@ -118,6 +121,10 @@ export class Workflow {
       {
         label: "设置",
         click: () => this.openSettings(),
+      },
+      {
+        label: "翻译 SRT 字幕",
+        click: () => this.subtitles.open(),
       },
       { type: "separator" },
       {
@@ -373,6 +380,7 @@ export class Workflow {
     return this.window.visible ? this.window.browserWindow : null;
   }
   close(): void {
+    this.subtitles.cancel();
     this.overlay.close();
     this.dismiss();
     this.hotkey.close();
