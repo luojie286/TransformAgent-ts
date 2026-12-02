@@ -56,6 +56,8 @@ npm start
 
 ## 运行测试
 
+GitHub 的 Windows CI 会在针对 `main` 的 PR 及推送 `main` 时运行，覆盖类型检查、桌面构建、带校验和的 OCR 模型准备、Vitest 与 OCR fixture，以及使用本地翻译模拟的 headless Chromium 测试。
+
 ```powershell
 npm test
 ```
@@ -65,8 +67,6 @@ npm test
 执行 `npm run test:network` 可用本地模拟服务验证桌面端的 SSE、重定向、Cookie 隔离和取消请求。
 
 在解锁的 Windows 桌面运行 `npm run test:clipboard`，可用合成剪贴板输入和本地模拟服务验证托盘入口、浮窗与翻译请求。
-
-GitHub 的 Windows CI 会在针对 `main` 的 PR 及推送 `main` 时运行，覆盖类型检查、桌面构建、带校验和的 OCR 模型准备、Vitest 与 OCR fixture，以及使用本地翻译模拟的 headless Chromium 测试。
 
 ## 打包
 
