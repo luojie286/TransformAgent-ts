@@ -104,8 +104,10 @@
 
     stop(): void {
       clearTimeout(this.timer);
+      this.timer = undefined;
       this.mutations.disconnect();
       this.intersection.disconnect();
+      this.intersection.takeRecords();
       const port = this.port;
       this.port = null;
       port?.disconnect();
@@ -114,6 +116,7 @@
       this.paragraphs.clear();
       this.dirtyBlocks.clear();
       this.dirtySubtrees.clear();
+      this.roots = [];
     }
 
     private invalidate(records: MutationRecord[]): void {
@@ -333,6 +336,7 @@
   }
 
   let page: PageTranslation | null = null;
+  let suspendedPage: PageTranslation | null = null;
   chrome.runtime.onMessage.addListener((command: PageTranslationCommand, sender, respond) => {
     if (sender.id !== chrome.runtime.id || command.type !== "toggle-page") return;
     let status: PageTranslationStatus;
@@ -353,9 +357,22 @@
     }
     respond(status);
   });
-  addEventListener("pagehide", () => {
+  // Only the browser can suspend or restore an enabled translation session.
+  addEventListener("pagehide", (event) => {
+    if (!event.isTrusted) return;
     globalThis.transformAgentSelection?.close();
+    suspendedPage = event.persisted ? page : null;
     page?.stop();
     page = null;
+  });
+  addEventListener("pageshow", (event) => {
+    if (!event.isTrusted || !event.persisted) return;
+    const restored = suspendedPage;
+    suspendedPage = null;
+    if (page || !restored) return;
+    page = restored;
+    page.start();
+    const notice: PageTranslationNotice = { type: "page-resumed" };
+    void chrome.runtime.sendMessage(notice).catch(() => {});
   });
 })();

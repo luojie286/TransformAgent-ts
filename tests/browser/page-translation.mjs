@@ -40,10 +40,12 @@ const html = [
   "</main>",
 ].join("\n");
 
-const server = createServer((request, response) => {
+function serveFixture(_request, response) {
   response.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
   response.end(html);
-});
+}
+const server = createServer(serveFixture);
+const historyDestination = createServer(serveFixture);
 async function waitForText(locator, text) {
   await locator.filter({ hasText: text }).waitFor({ timeout: 12_000 });
   assert.equal(await locator.textContent(), text);
@@ -72,6 +74,7 @@ try {
   context = await chromium.launchPersistentContext("", {
     channel: "chromium",
     headless: true,
+    ignoreDefaultArgs: ["--disable-back-forward-cache"],
     args: [
       "--enable-unsafe-extension-debugging",
       "--disable-extensions-except=" + extension,
@@ -595,10 +598,78 @@ try {
 
   assert.ok(calls.every(({ method, model, hasAuthorization }) =>
     method === "POST" && model === "deepseek-flash" && hasAuthorization));
+
+  // BFCache restore must preserve the enabled state and its translations.
+  const beforeBackForward = calls.length;
+  const backForwardSource = "返回本页后继续阅读这段正文。";
+  const waitForHistoryRestore = (count) => page.waitForFunction((expected) =>
+    window.__backForwardRestores === expected, count, { timeout: 12_000 });
+  const translationBadge = (expected) => worker.evaluate(async ({ tabId, expected }) => {
+    const deadline = Date.now() + 5_000;
+    let badge = await chrome.action.getBadgeText({ tabId });
+    while (badge !== expected && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      badge = await chrome.action.getBadgeText({ tabId });
+    }
+    return badge;
+  }, { tabId, expected });
+  await replaceParagraphs([{ id: "back-forward", text: backForwardSource, lang: "zh-CN" }]);
+  await page.evaluate(() => {
+    window.__backForwardRestores = 0;
+    window.addEventListener("pageshow", (event) => {
+      if (event.isTrusted && event.persisted) window.__backForwardRestores++;
+    });
+  });
+  await toggle();
+  await waitForText(translationAt("back-forward"), resultFor(backForwardSource));
+  assert.equal(await translationAt("back-forward").getAttribute("lang"), "en");
+  historyDestination.listen(0, "127.0.0.1");
+  await once(historyDestination, "listening");
+  const nextHistoryUrl = "http://127.0.0.1:" + historyDestination.address().port;
+  await page.goto(nextHistoryUrl);
+  assert.equal(await page.locator(translated).count(), 0);
+  assert.equal(await translationBadge(""), "");
+  await page.goBack({ waitUntil: "commit" });
+  await waitForHistoryRestore(1);
+  await translationAt("back-forward").waitFor({ timeout: 12_000 });
+  await waitForText(translationAt("back-forward"), resultFor(backForwardSource));
+  assert.equal(await translationBadge("译"), "译");
+
+  const outputSurvived = await translationAt("back-forward").evaluate((output) => {
+    window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));
+    window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+    return output.isConnected;
+  });
+  assert.equal(outputSurvived, true, "page scripts cannot suspend translation");
+
+  const afterHistorySource = "恢复后新增的内容也可以继续翻译。";
+  await page.evaluate((source) => {
+    const paragraph = document.createElement("p");
+    paragraph.id = "after-history";
+    paragraph.lang = "zh-CN";
+    paragraph.textContent = source;
+    document.querySelector("main").append(paragraph);
+  }, afterHistorySource);
+  await waitForText(translationAt("after-history"), resultFor(afterHistorySource));
+
+  await stopPageTranslation();
+  await page.goForward({ waitUntil: "commit" });
+  assert.equal(await page.locator(translated).count(), 0);
+  await page.goBack({ waitUntil: "commit" });
+  await waitForHistoryRestore(2);
+  assert.equal(await page.locator(translated).count(), 0);
+  assert.equal(await translationBadge(""), "");
+  await toggle();
+  await waitForText(translationAt("after-history"), resultFor(afterHistorySource));
+  await stopPageTranslation();
+  assert.deepEqual(calls.slice(beforeBackForward).map(({ target, source }) => [target, source]),
+    [["English", backForwardSource], ["English", afterHistorySource]]);
+
   console.log("Chromium extension integration passed");
 } finally {
   capacityRequests.resolve();
   sharedResponse.resolve();
   await context?.close();
+  if (historyDestination.listening) await new Promise((resolve) => historyDestination.close(resolve));
   await new Promise((resolve) => server.close(resolve));
 }
