@@ -4,7 +4,14 @@ import { createServer } from "node:http";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
 import { selectionPanel } from "./selection-panel.mjs";
-import { selectAcrossWidgetEditor, selectBesideNativeControls, selectReadOnlyWidget } from "./selection-fixtures.mjs";
+import {
+  focusTransparentInput,
+  selectAcrossVisibleInput,
+  selectAcrossWidgetEditor,
+  selectBesideNativeControls,
+  selectReadOnlyWidget,
+  selectWithinWidgetEditor,
+} from "./selection-fixtures.mjs";
 
 const extension = fileURLToPath(new URL("../../dist/browser-extension", import.meta.url));
 const translated = "[data-transformagent-translation]";
@@ -366,9 +373,43 @@ try {
   await expectEditableBlocked();
   await page.evaluate(() => { document.designMode = "on"; });
   await expectEditableBlocked();
-  await selectAcrossWidgetEditor(page);
-  await expectEditableBlocked();
   await page.evaluate(() => { document.designMode = "off"; });
+
+  async function expectRangeEditorBlocked() {
+    const state = await page.evaluate(() => ({
+      designMode: document.designMode,
+      focusedEditor: Boolean(document.activeElement?.matches("input,textarea,select,[role~='textbox'],[role~='searchbox']")),
+      hasText: Boolean(window.getSelection()?.toString().trim()),
+    }));
+    // Neither of the earlier editor checks should explain these outcomes.
+    assert.deepEqual(state, { designMode: "off", focusedEditor: false, hasText: true });
+    await expectEditableBlocked();
+  }
+
+  for (const select of [selectAcrossWidgetEditor, selectWithinWidgetEditor, selectAcrossVisibleInput]) {
+    await select(page);
+    await expectRangeEditorBlocked();
+  }
+
+  const crossesRoots = await page.evaluate(() => {
+    document.activeElement?.blur();
+    const start = document.createTextNode("Text outside the component. ");
+    const host = document.createElement("span");
+    const shadow = host.attachShadow({ mode: "closed" });
+    const field = document.createElement("input");
+    const end = document.createTextNode("Text inside the component.");
+    shadow.append(field, end);
+    document.body.append(start, host);
+    const selection = window.getSelection();
+    selection.setBaseAndExtent(start, 0, end, end.length);
+    const [range] = selection.getComposedRanges({ shadowRoots: [shadow] });
+    return range.startContainer.getRootNode() === document && range.endContainer.getRootNode() === shadow;
+  });
+  assert.equal(crossesRoots, true, "the fixture really selects across DOM roots");
+  await expectRangeEditorBlocked();
+
+  assert.equal(await focusTransparentInput(page), true);
+  await expectEditableBlocked();
 
   await page.evaluate(() => {
     document.activeElement?.blur();
@@ -421,6 +462,7 @@ try {
   await panel.waitForClosed();
   assert.equal(await page.locator(translated).count(), 0);
 
+  await page.locator("#lead").scrollIntoViewIfNeeded();
   await selectText(page, "#lead", " ");
   await toggle();
   await waitForText(translationAt("lead"), resultFor(messages.changed));
