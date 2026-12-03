@@ -99,10 +99,16 @@
         attributes: true,
         attributeFilter: ["hidden", "aria-hidden", "contenteditable", "translate", "lang", "role", "style", "class"],
       });
+      // The page may have changed around navigation. Revalidate retained
+      // paragraphs and wait for fresh intersection data before sending jobs.
+      for (const element of this.paragraphs.keys()) {
+        this.dirtyBlocks.add(element);
+        this.intersection.observe(element);
+      }
       this.scan();
     }
 
-    stop(): void {
+    suspend(): void {
       clearTimeout(this.timer);
       this.timer = undefined;
       this.mutations.disconnect();
@@ -111,12 +117,22 @@
       const port = this.port;
       this.port = null;
       port?.disconnect();
-      for (const paragraph of this.paragraphs.values()) paragraph.output?.remove();
+      // Keep rendered results and their layout in the cached document, even
+      // when those results have aged out of the translation reuse cache.
+      for (const paragraph of this.paragraphs.values()) {
+        paragraph.pending = null;
+        paragraph.nearby = false;
+      }
       this.requests.clear();
-      this.paragraphs.clear();
       this.dirtyBlocks.clear();
       this.dirtySubtrees.clear();
       this.roots = [];
+    }
+
+    stop(): void {
+      this.suspend();
+      for (const paragraph of this.paragraphs.values()) paragraph.output?.remove();
+      this.paragraphs.clear();
     }
 
     private invalidate(records: MutationRecord[]): void {
@@ -362,7 +378,8 @@
     if (!event.isTrusted) return;
     globalThis.transformAgentSelection?.close();
     suspendedPage = event.persisted ? page : null;
-    page?.stop();
+    if (event.persisted) page?.suspend();
+    else page?.stop();
     page = null;
   });
   addEventListener("pageshow", (event) => {

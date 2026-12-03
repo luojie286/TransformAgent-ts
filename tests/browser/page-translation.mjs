@@ -616,14 +616,40 @@ try {
   }, { tabId, expected });
   await replaceParagraphs([{ id: "back-forward", text: backForwardSource, lang: "zh-CN" }]);
   await page.evaluate(() => {
+    const spacer = document.createElement("div");
+    spacer.style.height = "1800px";
+    document.querySelector("main").prepend(spacer);
     window.__backForwardRestores = 0;
     window.addEventListener("pageshow", (event) => {
       if (event.isTrusted && event.persisted) window.__backForwardRestores++;
     });
   });
   await toggle();
+  await page.locator("#back-forward").scrollIntoViewIfNeeded();
   await waitForText(translationAt("back-forward"), resultFor(backForwardSource));
   assert.equal(await translationAt("back-forward").getAttribute("lang"), "en");
+  const evicted = await worker.evaluate(async ({ tabId, source }) => {
+    const [probe] = await chrome.scripting.executeScript({
+      target: { tabId },
+      args: [source],
+      func: (source) => {
+        const cache = globalThis.transformAgentTranslationCache;
+        const key = cache.key("en", source, "zh-cn");
+        const wasCached = cache.get(key) !== undefined;
+        // Simulate subsequent translations filling the cache on a long page.
+        cache.set("newer-first", "x".repeat(64_000));
+        cache.set("newer-second", "y".repeat(64_000));
+        return wasCached && cache.get(key) === undefined;
+      },
+    });
+    return probe.result;
+  }, { tabId, source: backForwardSource });
+  assert.equal(evicted, true, "the displayed translation has been evicted from the reuse cache");
+  const readingPosition = await page.evaluate(() => {
+    window.scrollTo(0, document.documentElement.scrollHeight);
+    return window.scrollY;
+  });
+  assert.ok(readingPosition > 0);
   historyDestination.listen(0, "127.0.0.1");
   await once(historyDestination, "listening");
   const nextHistoryUrl = "http://127.0.0.1:" + historyDestination.address().port;
@@ -634,6 +660,8 @@ try {
   await waitForHistoryRestore(1);
   await translationAt("back-forward").waitFor({ timeout: 12_000 });
   await waitForText(translationAt("back-forward"), resultFor(backForwardSource));
+  assert.equal(calls.length, beforeBackForward + 1, "history restore keeps the displayed translation without requesting it again");
+  assert.equal(await page.evaluate(() => window.scrollY), readingPosition, "restoring translation preserves the reading position");
   assert.equal(await translationBadge("译"), "译");
 
   const outputSurvived = await translationAt("back-forward").evaluate((output) => {
@@ -662,9 +690,10 @@ try {
   assert.equal(await translationBadge(""), "");
   await toggle();
   await waitForText(translationAt("after-history"), resultFor(afterHistorySource));
+  await waitForText(translationAt("back-forward"), resultFor(backForwardSource));
   await stopPageTranslation();
   assert.deepEqual(calls.slice(beforeBackForward).map(({ target, source }) => [target, source]),
-    [["English", backForwardSource], ["English", afterHistorySource]]);
+    [["English", backForwardSource], ["English", afterHistorySource], ["English", backForwardSource]]);
 
   console.log("Chromium extension integration passed");
 } finally {
