@@ -64,6 +64,8 @@ npm start
 
 ## 运行测试
 
+GitHub 的 Windows CI 会在针对 `main` 的 PR 及推送 `main` 时运行，覆盖类型检查、桌面构建、带校验和的 OCR 模型准备、Vitest 与 OCR fixture，以及使用本地翻译模拟的 headless Chromium 测试。
+
 ```powershell
 npm test
 ```
