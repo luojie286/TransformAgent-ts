@@ -7,6 +7,7 @@ type PageTranslationCommand = {
   targetLanguage: BrowserTranslationTarget;
 };
 type PageTranslationStatus = "on" | "off" | "needs-key" | "selection";
+type PageTranslationNotice = { type: "page-resumed" };
 
 // Both files are injected as classic scripts into the same isolated world.
 declare var transformAgentSelection: {
