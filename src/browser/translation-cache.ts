@@ -41,7 +41,8 @@
     },
   };
 
-  addEventListener("pagehide", () => {
+  addEventListener("pagehide", (event) => {
+    if (!event.isTrusted || event.persisted) return;
     entries.clear();
     units = 0;
   });

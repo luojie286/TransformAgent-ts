@@ -29,6 +29,15 @@ async function setAction(tabId: number, badge: string, title: string): Promise<v
   ]).catch(() => {}); // The tab may have closed while a request was running.
 }
 
+function setTranslationActive(tabId: number): Promise<void> {
+  return setAction(tabId, "译", "网页翻译已开启，点击恢复原文");
+}
+
+function pageTabId(sender: chrome.runtime.MessageSender | undefined): number | undefined {
+  if (sender?.id !== chrome.runtime.id || sender.frameId !== 0 || !/^https?:\/\//.test(sender.url ?? "")) return undefined;
+  return sender.tab?.id;
+}
+
 chrome.action.onClicked.addListener(async (tab) => {
   if (tab.id === undefined) return;
   const tabId = tab.id;
@@ -61,7 +70,7 @@ chrome.action.onClicked.addListener(async (tab) => {
       documentId: frame.documentId,
     });
     if (status === "on") {
-      await setAction(tabId, "译", "网页翻译已开启，点击恢复原文");
+      await setTranslationActive(tabId);
     } else if (status === "off" || status === "selection") {
       await setAction(tabId, "", "TransformAgent 网页翻译");
     } else if (status === "needs-key") {
@@ -77,15 +86,20 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   if (changeInfo.status === "loading") void setAction(tabId, "", "TransformAgent 网页翻译");
 });
 
+chrome.runtime.onMessage.addListener((message: PageTranslationNotice, sender) => {
+  if (message?.type !== "page-resumed" || sender.documentLifecycle !== "active") return;
+  const tabId = pageTabId(sender);
+  if (tabId !== undefined) void setTranslationActive(tabId);
+});
+
 chrome.runtime.onConnect.addListener((port) => {
-  const sender = port.sender;
-  if (port.name !== "page-translation" || sender?.id !== chrome.runtime.id ||
-      sender.frameId !== 0 || sender.tab?.id === undefined || !/^https?:\/\//.test(sender.url ?? "")) {
+  const senderTabId = pageTabId(port.sender);
+  if (port.name !== "page-translation" || senderTabId === undefined) {
     port.disconnect();
     return;
   }
 
-  const tabId = sender.tab.id;
+  const tabId = senderTabId;
   const pending = new Map<number, { request?: TranslationRequest }>();
   function reply(result: PageTranslationResult): void {
     try {

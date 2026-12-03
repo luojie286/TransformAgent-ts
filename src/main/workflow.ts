@@ -10,6 +10,7 @@ import { performance } from "node:perf_hooks";
 import { join } from "node:path";
 import { app, clipboard, Menu, Notification, Tray, nativeImage, screen, type BrowserWindow, type Display } from "electron";
 import { OcrQueue } from "../ocr-worker/ocr-queue.js";
+import { inspectClipboardImage, type ClipboardImage } from "../core/clipboard-image.js";
 import { inspectClipboardText } from "../core/clipboard-text.js";
 import { Shortcut } from "../core/hotkey.js";
 import { DEFAULT_HOTKEY } from "../core/hotkey.js";
@@ -37,6 +38,7 @@ export interface WorkflowDeps {
   client?: TranslationClient;
   ocrDirectory?: string;
   readClipboardText?: () => Promise<string>;
+  readClipboardImage?: () => Promise<ClipboardImage>;
   writeClipboardText?: (text: string) => Promise<void>;
   captureScreen?: typeof captureAtCursor;
 }
@@ -46,6 +48,7 @@ export class Workflow {
   private readonly client: TranslationClient;
   private readonly subtitles: SubtitleWorkflow;
   private readonly readClipboardText: () => Promise<string>;
+  private readonly readClipboardImage: () => Promise<ClipboardImage>;
   private readonly writeClipboardText: (text: string) => Promise<void>;
   private readonly captureScreen: typeof captureAtCursor;
   private readonly window: TranslationWindow;
@@ -59,6 +62,7 @@ export class Workflow {
   private source = "";
   private sourceDeadlineMs: number | undefined;
   private ocrRunning = false;
+  private emptyOcrMessage = "未识别到文字，请重新框选。";
   private pending: { requestId: number; image: Uint8Array } | null = null;
   private started = 0;
   private firstSentence = false;
@@ -77,6 +81,7 @@ export class Workflow {
     this.client = deps.client ?? createDesktopTranslationClient();
     this.subtitles = new SubtitleWorkflow(this.client, () => this.settings.config());
     this.readClipboardText = deps.readClipboardText ?? (() => clipboard.readText());
+    this.readClipboardImage = deps.readClipboardImage ?? (async () => inspectClipboardImage(await clipboard.read()));
     this.writeClipboardText = deps.writeClipboardText ?? ((text) => clipboard.writeText(text));
     this.captureScreen = deps.captureScreen ?? captureAtCursor;
     this.window = new TranslationWindow({
@@ -113,6 +118,10 @@ export class Workflow {
       {
         label: "翻译剪贴板文字",
         click: () => this.translateClipboard(),
+      },
+      {
+        label: "翻译剪贴板图片",
+        click: () => this.translateClipboardImage(),
       },
       {
         label: "快捷键设置",
@@ -185,7 +194,7 @@ export class Workflow {
     }
   }
 
-  async translateClipboard(): Promise<void> {
+  private openClipboardWindow(status: string): number {
     this.overlay.close();
     this.dismiss();
     const requestId = this.requestId;
@@ -194,8 +203,12 @@ export class Workflow {
     const point = screen.getCursorScreenPoint();
     const display = screen.getDisplayNearestPoint(point);
     const size = { width: 1, height: 1 };
-    this.window.open(display, { ...point, ...size }, size, "正在读取剪贴板…");
+    this.window.open(display, { ...point, ...size }, size, status);
+    return requestId;
+  }
 
+  async translateClipboard(): Promise<void> {
+    const requestId = this.openClipboardWindow("正在读取剪贴板…");
     let text: string;
     try {
       text = await this.readClipboardText();
@@ -216,6 +229,34 @@ export class Workflow {
     }
   }
 
+  async translateClipboardImage(): Promise<void> {
+    const requestId = this.openClipboardWindow("正在读取剪贴板图片…");
+    let image: ClipboardImage;
+    try {
+      image = await this.readClipboardImage();
+    } catch {
+      if (requestId === this.requestId) this.window.setStatus("无法读取剪贴板图片，请重新复制。");
+      return;
+    }
+    if (requestId !== this.requestId) return;
+
+    switch (image.kind) {
+      case "missing":
+        this.window.setStatus("剪贴板中没有可识别的图片，请先复制图片。");
+        break;
+      case "invalid":
+        this.window.setStatus("剪贴板图片格式无效，请重新复制图片。");
+        break;
+      case "too-large":
+        this.window.setStatus("剪贴板图片太大，请复制较小的图片。");
+        break;
+      case "image":
+        this.window.setStatus("正在识别剪贴板图片…");
+        this.enqueueOcr(image.png, "未在图片中识别到文字，请重新复制清晰的图片。");
+        break;
+    }
+  }
+
   private onSelected(frame: ScreenFrame, display: Display, rect: Rect): void {
     this.started = performance.now();
     const anchor: Rect = {
@@ -226,7 +267,11 @@ export class Workflow {
     };
     const cropped = frame.crop(rect, display.size.width, display.size.height);
     this.window.open(display, anchor, { width: rect.width, height: rect.height });
-    const image = encodePng(cropped.data, cropped.width, cropped.height);
+    this.enqueueOcr(encodePng(cropped.data, cropped.width, cropped.height));
+  }
+
+  private enqueueOcr(image: Uint8Array, emptyMessage = "未识别到文字，请重新框选。"): void {
+    this.emptyOcrMessage = emptyMessage;
     if (this.ocrRunning) {
       // Keep just the latest crop while a previous native inference exits.
       this.pending = { requestId: this.requestId, image };
@@ -252,7 +297,7 @@ export class Workflow {
     if (error) {
       this.window.setStatus(error);
     } else if (!text.trim()) {
-      this.window.setStatus("未识别到文字，请重新框选。");
+      this.window.setStatus(this.emptyOcrMessage);
     } else {
       this.translateSource(text);
     }
