@@ -565,15 +565,22 @@ try {
   // A mounted route can be hidden while another main landmark is visible.
   const previousSource = "阅读原来的帮助页。";
   const currentSource = "请在导入前检查格式。";
-  await page.evaluate(({ previous, current }) => {
+  const fallbackSource = "这段文章在窄屏显示。";
+  const routeStyle = await page.addStyleTag({ content: `
+    #current-route { display: contents; }
+    @media (max-width: 800px) {
+      #current-route { display: none; }
+    }
+  ` });
+  await page.evaluate(({ previous, current, fallback }) => {
     document.body.innerHTML = [
       '<main id="previous-route" lang="zh-CN" hidden><p id="previous-copy">' + previous + "</p></main>",
       '<main id="current-route" lang="zh-CN"><p id="current-copy">' + current + "</p></main>",
-      '<article lang="zh-CN"><p id="outside-copy">这段文字位于主内容之外。</p></article>',
+      '<article lang="zh-CN"><p id="outside-copy">' + fallback + "</p></article>",
     ].join("");
     window.getSelection()?.removeAllRanges();
     document.activeElement?.blur();
-  }, { previous: previousSource, current: currentSource });
+  }, { previous: previousSource, current: currentSource, fallback: fallbackSource });
   const showRoute = (id) => page.evaluate((visibleId) => {
     for (const landmark of document.querySelectorAll("body > main")) {
       landmark.hidden = landmark.id !== visibleId;
@@ -591,9 +598,18 @@ try {
   await translationAt("previous-copy").waitFor({ state: "detached", timeout: 12_000 });
   await waitForText(translationAt("current-copy"), resultFor(currentSource));
   assert.equal(await translationAt("outside-copy").count(), 0);
+  const viewport = page.viewportSize();
+  assert.ok(viewport && viewport.width > 800);
+  await page.setViewportSize({ ...viewport, width: 800 });
+  await waitForText(translationAt("outside-copy"), resultFor(fallbackSource));
+  await translationAt("current-copy").waitFor({ state: "detached", timeout: 12_000 });
+  await page.setViewportSize(viewport);
+  await translationAt("outside-copy").waitFor({ state: "detached", timeout: 12_000 });
+  await waitForText(translationAt("current-copy"), resultFor(currentSource));
   await stopPageTranslation();
+  await routeStyle.evaluate((style) => style.remove());
   assert.deepEqual(calls.slice(beforeHiddenRoutes).map(({ target, source }) => [target, source]),
-    [["English", currentSource], ["English", previousSource]]);
+    [["English", currentSource], ["English", previousSource], ["English", fallbackSource]]);
 
   const english = "The town library opens at eight every morning. Readers can borrow books, reserve a quiet table, and ask the librarians for research help.";
   const spanish = "La biblioteca del barrio abre temprano cada mañana. Los lectores pueden pedir libros prestados, reservar una mesa y hablar con los bibliotecarios.";
