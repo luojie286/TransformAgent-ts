@@ -1,5 +1,5 @@
 // Copy static renderer assets (HTML/CSS) next to the compiled renderer scripts.
-import { cpSync, mkdirSync, readdirSync, statSync } from "node:fs";
+import { copyFileSync, mkdirSync, readdirSync, statSync } from "node:fs";
 import { join, dirname, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -15,7 +15,7 @@ function walk(directory) {
     } else if (/\.(html|css)$/.test(name)) {
       const destination = join(target, relative(source, entry));
       mkdirSync(dirname(destination), { recursive: true });
-      cpSync(entry, destination);
+      copyFileSync(entry, destination);
     }
   }
 }

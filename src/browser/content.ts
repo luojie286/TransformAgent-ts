@@ -33,27 +33,65 @@
     elements: Set<HTMLElement>;
   }
 
-  function readSource(element: HTMLElement): string {
-    const header = element.closest("header");
-    if (!element.matches(BLOCKS) || element.closest(EXCLUDED_BLOCKS) || element.querySelector(BLOCKS) ||
-        (header && !header.closest(MAIN))) return "";
+  interface ParagraphSource {
+    text: string;
+    before: Element | null;
+  }
 
+  function readSource(element: HTMLElement): ParagraphSource | null {
+    const header = element.closest("header");
+    if (!element.matches(BLOCKS) || element.closest(EXCLUDED_BLOCKS) ||
+        (header && !header.closest(MAIN))) return null;
+
+    const isListItem = element.localName === "li";
+    if (!isListItem && element.querySelector(BLOCKS)) return null;
+
+    let before: Element | null = null;
+    let hasNestedBlock = false;
     const walker = document.createTreeWalker(element, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
       acceptNode(node) {
         if (node instanceof Element) {
+          // A sublist owns its items even when a layout container wraps it.
+          if (isListItem && node.matches("ul,ol")) {
+            before ??= node;
+            return NodeFilter.FILTER_REJECT;
+          }
           if (node.matches(EXCLUDED)) return NodeFilter.FILTER_REJECT;
           const style = getComputedStyle(node);
           if (style.display === "none" || style.visibility !== "visible") return NodeFilter.FILTER_REJECT;
+          if (isListItem && node.matches(BLOCKS)) {
+            hasNestedBlock = true;
+            return NodeFilter.FILTER_REJECT;
+          }
           if (node.tagName !== "BR") return NodeFilter.FILTER_SKIP;
         }
         return NodeFilter.FILTER_ACCEPT;
       },
     });
     const parts: string[] = [];
-    while (walker.nextNode()) {
-      parts.push(walker.currentNode.nodeType === Node.TEXT_NODE ? walker.currentNode.nodeValue ?? "" : " ");
+    while (walker.nextNode() && !hasNestedBlock) {
+      const node = walker.currentNode;
+      const part = node.nodeType === Node.TEXT_NODE ? node.nodeValue ?? "" : " ";
+      // Separate text on either side of a sublist and keep the first sublist
+      // following the last source text as the translation's insertion point.
+      if (before && part.trim()) {
+        parts.push(" ");
+        before = null;
+      }
+      parts.push(part);
     }
-    return parts.join("").replace(/\s+/g, " ").trim();
+    if (hasNestedBlock) return null;
+    return {
+      text: parts.join("").replace(/\s+/g, " ").trim(),
+      before,
+    };
+  }
+
+  function placeOutput(element: HTMLElement, output: HTMLSpanElement, before: Element | null): void {
+    const parent = before?.parentElement ?? element;
+    if (output.parentNode !== parent || (element.localName === "li" && output.nextSibling !== before)) {
+      parent.insertBefore(output, before);
+    }
   }
 
   function languageOf(element: HTMLElement): string {
@@ -102,21 +140,40 @@
         attributes: true,
         attributeFilter: ["hidden", "aria-hidden", "contenteditable", "translate", "lang", "role", "style", "class"],
       });
+      // The page may have changed around navigation. Revalidate retained
+      // paragraphs and wait for fresh intersection data before sending jobs.
+      for (const element of this.paragraphs.keys()) {
+        this.dirtyBlocks.add(element);
+        this.intersection.observe(element);
+      }
       this.scan();
     }
 
-    stop(): void {
+    suspend(): void {
       clearTimeout(this.timer);
+      this.timer = undefined;
       this.mutations.disconnect();
       this.intersection.disconnect();
+      this.intersection.takeRecords();
       const port = this.port;
       this.port = null;
       port?.disconnect();
-      for (const paragraph of this.paragraphs.values()) paragraph.output?.remove();
+      // Keep rendered results and their layout in the cached document, even
+      // when those results have aged out of the translation reuse cache.
+      for (const paragraph of this.paragraphs.values()) {
+        paragraph.pending = null;
+        paragraph.nearby = false;
+      }
       this.requests.clear();
-      this.paragraphs.clear();
       this.dirtyBlocks.clear();
       this.dirtySubtrees.clear();
+      this.roots = [];
+    }
+
+    stop(): void {
+      this.suspend();
+      for (const paragraph of this.paragraphs.values()) paragraph.output?.remove();
+      this.paragraphs.clear();
     }
 
     private invalidate(records: MutationRecord[]): void {
@@ -189,20 +246,20 @@
       if (!this.inScope(element)) return;
       const previous = this.paragraphs.get(element);
       const source = readSource(element);
-      if (source.length < 2 || source.length > this.maxSourceLength || !LETTER.test(source)) {
+      if (!source || source.text.length < 2 || source.text.length > this.maxSourceLength || !LETTER.test(source.text)) {
         if (previous) this.remove(element, previous);
         return;
       }
 
       const sourceLanguage = languageOf(element);
-      if (previous?.source === source && previous.sourceLanguage === sourceLanguage) {
-        if (previous.output && previous.output.parentNode !== element) element.append(previous.output);
+      if (previous?.source === source.text && previous.sourceLanguage === sourceLanguage) {
+        if (previous.output) placeOutput(element, previous.output, source.before);
         return;
       }
 
       // Recycled SPA nodes can still have a request for their old text.
       if (previous) this.remove(element, previous);
-      this.paragraphs.set(element, { source, sourceLanguage, nearby: false, pending: null, output: null, skipped: false });
+      this.paragraphs.set(element, { source: source.text, sourceLanguage, nearby: false, pending: null, output: null, skipped: false });
       this.intersection.observe(element);
     }
 
@@ -253,13 +310,14 @@
         const existing = Array.from(this.requests.values()).find((request) => request.cacheKey === cacheKey);
         if (cached === undefined && !existing && this.requests.size >= MAX_CONCURRENT) continue;
         if (!this.inScope(element) || !element.getClientRects().length || getComputedStyle(element).visibility !== "visible") continue;
-        if (readSource(element) !== paragraph.source || languageOf(element) !== paragraph.sourceLanguage) {
+        const source = readSource(element);
+        if (source?.text !== paragraph.source || languageOf(element) !== paragraph.sourceLanguage) {
           this.scheduleScan(element);
           continue;
         }
 
         if (cached !== undefined) {
-          this.showResult(element, paragraph, { translation: cached });
+          this.showResult(element, paragraph, { translation: cached }, source.before);
           continue;
         }
         if (existing) {
@@ -289,9 +347,10 @@
         const paragraph = this.paragraphs.get(element);
         if (paragraph?.pending !== result.id) continue;
         paragraph.pending = null;
-        if (this.inScope(element) && readSource(element) === paragraph.source && languageOf(element) === paragraph.sourceLanguage) {
+        const source = this.inScope(element) ? readSource(element) : null;
+        if (source?.text === paragraph.source && languageOf(element) === paragraph.sourceLanguage) {
           if ("skipped" in result) paragraph.skipped = true;
-          else this.showResult(element, paragraph, result);
+          else this.showResult(element, paragraph, result, source.before);
         } else {
           this.scheduleScan(element);
         }
@@ -299,7 +358,7 @@
       if (continueQueue) this.translateNearby();
     }
 
-    private showResult(element: HTMLElement, paragraph: Paragraph, result: PageTranslationOutcome): void {
+    private showResult(element: HTMLElement, paragraph: Paragraph, result: PageTranslationOutcome, before: Element | null): void {
       const output = document.createElement("span");
       output.dataset.transformagentTranslation = "";
       output.lang = this.targetLanguage;
@@ -331,11 +390,12 @@
       }
       this.outputs.add(output);
       paragraph.output = output;
-      element.append(output);
+      placeOutput(element, output, before);
     }
   }
 
   let page: PageTranslation | null = null;
+  let suspendedPage: PageTranslation | null = null;
   chrome.runtime.onMessage.addListener((command: PageTranslationCommand, sender, respond) => {
     if (sender.id !== chrome.runtime.id || command.type !== "toggle-page") return;
     let status: PageTranslationStatus;
@@ -356,9 +416,23 @@
     }
     respond(status);
   });
-  addEventListener("pagehide", () => {
+  // Only the browser can suspend or restore an enabled translation session.
+  addEventListener("pagehide", (event) => {
+    if (!event.isTrusted) return;
     globalThis.transformAgentSelection?.close();
-    page?.stop();
+    suspendedPage = event.persisted ? page : null;
+    if (event.persisted) page?.suspend();
+    else page?.stop();
     page = null;
+  });
+  addEventListener("pageshow", (event) => {
+    if (!event.isTrusted || !event.persisted) return;
+    const restored = suspendedPage;
+    suspendedPage = null;
+    if (page || !restored) return;
+    page = restored;
+    page.start();
+    const notice: PageTranslationNotice = { type: "page-resumed" };
+    void chrome.runtime.sendMessage(notice).catch(() => {});
   });
 })();
