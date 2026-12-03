@@ -13,7 +13,7 @@ interface SrtCue {
 
 export interface SrtDocument {
   hasBom: boolean;
-  newline: "\n" | "\r\n";
+  newline: "\n" | "\r\n" | "\r";
   cues: SrtCue[];
 }
 
@@ -24,7 +24,9 @@ export interface SubtitleCue {
 
 export function parseSrt(text: string): SrtDocument {
   const hasBom = text.startsWith("\uFEFF");
-  const newline = text.includes("\r\n") ? "\r\n" : "\n";
+  let newline: SrtDocument["newline"] = "\n";
+  if (text.includes("\r\n")) newline = "\r\n";
+  else if (!text.includes("\n") && text.includes("\r")) newline = "\r";
   const body = (hasBom ? text.slice(1) : text).replace(/\r\n?/g, "\n");
   const cues: SrtCue[] = [];
   let lines: string[] = [];
@@ -92,8 +94,9 @@ export function parseSubtitleReply(response: string, batch: readonly SubtitleCue
         typeof item.text !== "string" || !item.text.trim()) {
       throw formatError();
     }
-    // An empty line starts a new SRT cue, so collapse empty translated lines.
-    translations.set(item.id, item.text.trim().replace(/\r\n?/g, "\n").replace(/\n(?:[ \t]*\n)+/g, "\n"));
+    // Use the parser's whitespace rule so a translation cannot split a cue.
+    const lines = item.text.replace(/\r\n?/g, "\n").split("\n");
+    translations.set(item.id, lines.filter((line) => line.trim()).join("\n").trim());
   }
   return translations;
 }

@@ -15,10 +15,20 @@ it("preserves source numbering, timing settings, BOM and CRLF in bilingual text"
     { numberLine: "7", timingLine: timing, text: "Third line." },
   ]);
   const [batch] = subtitleBatches(document.cues);
-  const translated = parseSubtitleReply('{"cues":[{"id":2,"text":" 后一句。 "},{"id":1,"text":"第一行。\\r\\n\\r\\n第二行。"}]}', batch);
+  const reply = JSON.stringify({ cues: [
+    { id: 2, text: " 后一句。 " },
+    { id: 1, text: "第一行。\r\n\r\n\u3000\r\n第二行。" },
+  ] });
+  const translated = parseSubtitleReply(reply, batch);
   expect(renderBilingualSrt(document, translated)).toBe("\uFEFF" + [
     "7", timing, "First line.", " Second line.", "第一行。", "第二行。", "", "7", timing, "Third line.", "后一句。", "",
   ].join(crlf));
+});
+
+it("preserves carriage return line endings", () => {
+  const document = parseSrt(["1", timing, "First line.", ""].join("\r"));
+  const bilingual = renderBilingualSrt(document, new Map([[1, "第一行。"]]));
+  expect(bilingual).toBe(["1", timing, "First line.", "第一行。", ""].join("\r"));
 });
 
 it.each(["", "\uFEFF", "invalid", "1\ntext without a time", `1\n${timing}`, `1\n${timing}\nA\n\ninvalid`])(
