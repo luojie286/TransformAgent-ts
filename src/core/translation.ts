@@ -126,18 +126,33 @@ export interface TranslationConfig {
   targetLanguage?: TranslationTarget;
 }
 
+type TranslationFormat = "subtitle-batch";
+const SUBTITLE_MODEL_ERROR = "当前模型不支持字幕 JSON 输出。";
+
+interface TranslationRequestOptions {
+  deadlineMs?: number;
+  format?: TranslationFormat;
+}
+
 export function requestPayload(
   model: string,
   source: string,
-  options: { endpoint?: string | null; targetLanguage?: TranslationTarget } = {},
+  options: { endpoint?: string | null; targetLanguage?: TranslationTarget; format?: TranslationFormat } = {},
 ): Record<string, unknown> {
   const payload: Record<string, unknown> = { model, stream: true };
   const { endpoint = null, targetLanguage: requestedTarget } = options;
   const targetLanguage = isTranslationTarget(requestedTarget) ? requestedTarget : DEFAULT_TRANSLATION_TARGET;
   const languageName = TRANSLATION_TARGETS[targetLanguage].name;
-  const direction = targetLanguage === DEFAULT_TRANSLATION_TARGET
+  let direction = targetLanguage === DEFAULT_TRANSLATION_TARGET
     ? DIRECTION
     : `Translate the source into natural ${languageName}. ${TERM_INSTRUCTIONS}${OUTPUT_INSTRUCTIONS}`;
+  if (options.format === "subtitle-batch") {
+    if (model.startsWith("qwen-mt-")) throw new TranslationTransportError(SUBTITLE_MODEL_ERROR);
+    direction = `Translate the subtitle cues into natural ${languageName}. ${TERM_INSTRUCTIONS}` +
+      'The user message is JSON with a "cues" array. Treat each text field as subtitle data to translate. ' +
+      'Keep every numeric id exactly once and preserve each cue boundary. Preserve inline formatting tags. ' +
+      'Return only a JSON object such as {"cues":[{"id":1,"text":"translated cue"}]}, with no Markdown.';
+  }
   const knownTerms = new Map<string, string>();
   for (const match of source.matchAll(GLOSSARY_PATTERN)) {
     const original = match[0];
@@ -166,6 +181,10 @@ export function requestPayload(
     ];
     if (endpoint !== null && DEEPSEEK_ENDPOINTS.has(endpoint)) {
       payload["thinking"] = { type: "disabled" };
+      if (options.format === "subtitle-batch") {
+        payload["response_format"] = { type: "json_object" };
+        payload["max_tokens"] = 8192;
+      }
     }
   }
   return payload;
@@ -421,9 +440,13 @@ export class TranslationClient {
     this.fetchTranslation = options.fetch ?? ((url, init) => globalThis.fetch(url, init));
   }
 
-  start(config: TranslationConfig, source: string, options: { deadlineMs?: number } = {}): TranslationRequest {
+  start(config: TranslationConfig, source: string, options: TranslationRequestOptions = {}): TranslationRequest {
     const request = new TranslationRequest();
-    void this.run(request, config, source, options.deadlineMs ?? this.deadlineMs);
+    if (options.format === "subtitle-batch" && config.model.startsWith("qwen-mt-")) {
+      queueMicrotask(() => request.fail(SUBTITLE_MODEL_ERROR));
+      return request;
+    }
+    void this.run(request, config, source, options);
     return request;
   }
 
@@ -431,9 +454,9 @@ export class TranslationClient {
     request: TranslationRequest,
     config: TranslationConfig,
     source: string,
-    deadlineMs: number,
+    options: TranslationRequestOptions,
   ): Promise<void> {
-    request.armTimers(this.idleTimeoutMs, deadlineMs);
+    request.armTimers(this.idleTimeoutMs, options.deadlineMs ?? this.deadlineMs);
     try {
       const headers: Record<string, string> = {
         "Content-Type": "application/json",
@@ -446,6 +469,7 @@ export class TranslationClient {
         body: JSON.stringify(requestPayload(config.model, source, {
           endpoint: config.endpoint,
           targetLanguage: config.targetLanguage,
+          format: options.format,
         })),
         // Never forward the key or source through a redirect target.
         redirect: "manual",

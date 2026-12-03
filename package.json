@@ -17,6 +17,7 @@
     "test:browser": "npm run build:browser && node tests/browser/page-translation.mjs",
     "test:network": "npm run build && electron tests/desktop/translation-network.mjs",
     "test:desktop": "npm run build && electron tests/desktop/hotkey-dialog.mjs",
+    "test:subtitles": "npm run build && electron tests/desktop/subtitle-translation.mjs",
     "test:clipboard": "npm run build && electron tests/desktop/clipboard-translation.mjs",
     "test:clipboard-image": "npm run build && electron tests/desktop/clipboard-image-translation.mjs",
     "prepare-models": "node scripts/prepare-models.ts",
