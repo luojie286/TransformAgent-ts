@@ -6,7 +6,8 @@
   scope.transformAgentPageInstalled = true;
 
   const BLOCKS = "p,h1,h2,h3,h4,h5,h6,li,blockquote,figcaption,[role='paragraph']";
-  const MAIN = "main,[role='main'],article";
+  const MAIN_LANDMARK = "main,[role='main']";
+  const MAIN = `${MAIN_LANDMARK},article`;
   const EXCLUDED = [
     "nav", "aside", "footer", "[role='navigation']", "[role='menu']", "[role='dialog']",
     "form", "button", "input", "textarea", "select", "pre", "script", "style", "template",
@@ -97,10 +98,22 @@
     return (element.closest("[lang]")?.getAttribute("lang") ?? "").trim().slice(0, 64).toLowerCase();
   }
 
+  function visibleLandmark(element: Element): boolean {
+    if (element.closest(EXCLUDED) || getComputedStyle(element).visibility !== "visible") return false;
+    // Inspect the ancestor styles so a visible display: contents landmark
+    // stays eligible and a landmark inside a hidden wrapper is skipped.
+    for (let ancestor: Element | null = element; ancestor; ancestor = ancestor.parentElement) {
+      const style = getComputedStyle(ancestor);
+      if (style.display === "none" || style.contentVisibility === "hidden") return false;
+    }
+    return true;
+  }
+
   function contentRoots(): Element[] {
-    const main = document.querySelector("main,[role='main']");
-    if (main) return [main];
-    const articles = Array.from(document.querySelectorAll("article"));
+    // Single-page sites can keep multiple main landmarks mounted.
+    const mains = Array.from(document.querySelectorAll(MAIN_LANDMARK)).filter(visibleLandmark);
+    if (mains.length) return mains;
+    const articles = Array.from(document.querySelectorAll("article")).filter(visibleLandmark);
     if (articles.length) return articles;
     return document.body ? [document.body] : [];
   }
@@ -120,6 +133,7 @@
       this.translateNearby();
     }, { rootMargin: "240px 0px" });
     private readonly mutations = new MutationObserver((records) => this.invalidate(records));
+    private readonly onResize = () => this.scheduleScan();
     private timer: number | undefined;
     private port: chrome.runtime.Port | null = null;
     private nextId = 0;
@@ -137,6 +151,7 @@
         attributes: true,
         attributeFilter: ["hidden", "aria-hidden", "contenteditable", "translate", "lang", "role", "style", "class"],
       });
+      window.addEventListener("resize", this.onResize);
       // The page may have changed around navigation. Revalidate retained
       // paragraphs and wait for fresh intersection data before sending jobs.
       for (const element of this.paragraphs.keys()) {
@@ -147,6 +162,7 @@
     }
 
     suspend(): void {
+      window.removeEventListener("resize", this.onResize);
       clearTimeout(this.timer);
       this.timer = undefined;
       this.mutations.disconnect();
