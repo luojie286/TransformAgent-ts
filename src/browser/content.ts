@@ -42,54 +42,54 @@
     if (!element.matches(BLOCKS) || element.closest(EXCLUDED_BLOCKS) ||
         (header && !header.closest(MAIN))) return null;
 
-    const sublists: Element[] = [];
-    if (element.localName === "li") {
-      // Direct sublists own their items. Other nested blocks, such as a
-      // paragraph wrapping the item's text, keep their separate translation.
-      for (const child of element.children) {
-        if (child.matches("ul,ol")) sublists.push(child);
-        else if (child.matches(BLOCKS) || child.querySelector(BLOCKS)) return null;
-      }
-    } else if (element.querySelector(BLOCKS)) {
-      return null;
-    }
+    const isListItem = element.localName === "li";
+    if (!isListItem && element.querySelector(BLOCKS)) return null;
 
+    let before: Element | null = null;
+    let hasNestedBlock = false;
     const walker = document.createTreeWalker(element, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
       acceptNode(node) {
         if (node instanceof Element) {
-          if (sublists.includes(node) || node.matches(EXCLUDED)) return NodeFilter.FILTER_REJECT;
+          // A sublist owns its items even when a layout container wraps it.
+          if (isListItem && node.matches("ul,ol")) {
+            before ??= node;
+            return NodeFilter.FILTER_REJECT;
+          }
+          if (node.matches(EXCLUDED)) return NodeFilter.FILTER_REJECT;
           const style = getComputedStyle(node);
           if (style.display === "none" || style.visibility !== "visible") return NodeFilter.FILTER_REJECT;
+          if (isListItem && node.matches(BLOCKS)) {
+            hasNestedBlock = true;
+            return NodeFilter.FILTER_REJECT;
+          }
           if (node.tagName !== "BR") return NodeFilter.FILTER_SKIP;
         }
         return NodeFilter.FILTER_ACCEPT;
       },
     });
     const parts: string[] = [];
-    let nextSublist = 0;
-    while (walker.nextNode()) {
+    while (walker.nextNode() && !hasNestedBlock) {
       const node = walker.currentNode;
       const part = node.nodeType === Node.TEXT_NODE ? node.nodeValue ?? "" : " ";
-      // Skipped lists separate surrounding phrases. The first list after
-      // the last source text is where the translation should be inserted.
-      if (part.trim()) {
-        while (nextSublist < sublists.length &&
-            (node.compareDocumentPosition(sublists[nextSublist]) & Node.DOCUMENT_POSITION_PRECEDING) !== 0) {
-          parts.push(" ");
-          nextSublist++;
-        }
+      // Separate text on either side of a sublist and keep the first sublist
+      // following the last source text as the translation's insertion point.
+      if (before && part.trim()) {
+        parts.push(" ");
+        before = null;
       }
       parts.push(part);
     }
+    if (hasNestedBlock) return null;
     return {
       text: parts.join("").replace(/\s+/g, " ").trim(),
-      before: sublists[nextSublist] ?? null,
+      before,
     };
   }
 
   function placeOutput(element: HTMLElement, output: HTMLSpanElement, before: Element | null): void {
-    if (output.parentNode !== element || (element.localName === "li" && output.nextSibling !== before)) {
-      element.insertBefore(output, before);
+    const parent = before?.parentElement ?? element;
+    if (output.parentNode !== parent || (element.localName === "li" && output.nextSibling !== before)) {
+      parent.insertBefore(output, before);
     }
   }
 

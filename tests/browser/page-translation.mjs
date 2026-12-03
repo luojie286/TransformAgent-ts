@@ -672,6 +672,8 @@ try {
     "nested-leaf": "Choose a local directory.",
     "wrapped-paragraph": "Review the defaults.",
     "wrapped-child": "Keep the current setting.",
+    "wrapped-list-label": "Read the deployment guide.",
+    "wrapped-list-child": "Keep the installer handy.",
     "trailing-parent": "Complete the check. Then restart the application.",
     "trailing-child": "Verify the port is open.",
   };
@@ -685,6 +687,8 @@ try {
       '<ol id="deep-list"><li id="nested-leaf">Choose a local directory.</li></ol></li></ul></li>',
       '<li id="wrapped-parent"><p id="wrapped-paragraph">Review the defaults.</p>',
       '<ul><li id="wrapped-child">Keep the current setting.</li></ul></li>',
+      '<li><div id="wrapped-list-label">Read the deployment guide.',
+      '<ul id="wrapped-list"><li id="wrapped-list-child">Keep the installer handy.</li></ul></div></li>',
       '<li id="trailing-parent">Complete the check.<ul><li id="trailing-child">Verify the port is open.</li></ul>',
       'Then restart the application.</li></ol></main>',
     ].join("");
@@ -698,6 +702,7 @@ try {
   assert.equal(await translationAt("nested-parent").evaluate((output) => output.nextSibling?.id), "nested-list");
   assert.equal(await translationAt("nested-child").evaluate((output) => output.nextSibling?.id), "deep-list");
   assert.equal(await translationAt("wrapped-parent").count(), 0);
+  assert.equal(await translationAt("wrapped-list-label").evaluate((output) => output.nextSibling?.id), "wrapped-list");
   assert.equal(await translationAt("trailing-parent").evaluate((output) => output.previousSibling?.nodeValue),
     "Then restart the application.");
 
