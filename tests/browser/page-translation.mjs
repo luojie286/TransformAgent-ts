@@ -4,6 +4,14 @@ import { createServer } from "node:http";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
 import { selectionPanel } from "./selection-panel.mjs";
+import {
+  focusTransparentInput,
+  selectAcrossVisibleInput,
+  selectAcrossWidgetEditor,
+  selectBesideNativeControls,
+  selectReadOnlyWidget,
+  selectWithinWidgetEditor,
+} from "./selection-fixtures.mjs";
 
 const extension = fileURLToPath(new URL("../../dist/browser-extension", import.meta.url));
 const translated = "[data-transformagent-translation]";
@@ -33,6 +41,7 @@ const html = [
     inputTypes.map((type) => '<input id="field-' + type + '" type="' + type + '">').join("") + "</form>",
   '<div id="editable" contenteditable>Draft text in an editable area.</div>',
   '<div id="role-editor" role="textbox" tabindex="0">Text in an ARIA editor.</div>',
+  '<div id="search-editor" role="searchbox" tabindex="0">Text in a search editor.</div>',
   '<p id="failure">' + messages.failure + "</p>",
   '<p id="whitespace">' + messages.whitespace + "</p>",
   '<div style="height:1800px"></div>',
@@ -40,17 +49,19 @@ const html = [
   "</main>",
 ].join("\n");
 
-const server = createServer((request, response) => {
+function serveFixture(_request, response) {
   response.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
   response.end(html);
-});
+}
+const server = createServer(serveFixture);
+const historyDestination = createServer(serveFixture);
 async function waitForText(locator, text) {
   await locator.filter({ hasText: text }).waitFor({ timeout: 12_000 });
   assert.equal(await locator.textContent(), text);
 }
 
 const selectText = (page, selector, text) => page.locator(selector).evaluate((element, value) => {
-  if (element.isContentEditable || element.getAttribute("role") === "textbox") element.focus();
+  if (element.isContentEditable || element.matches("[role~='textbox'],[role~='searchbox']")) element.focus();
   else document.activeElement?.blur();
   const node = element.firstChild;
   const start = node.textContent.indexOf(value);
@@ -72,6 +83,7 @@ try {
   context = await chromium.launchPersistentContext("", {
     channel: "chromium",
     headless: true,
+    ignoreDefaultArgs: ["--disable-back-forward-cache"],
     args: [
       "--enable-unsafe-extension-debugging",
       "--disable-extensions-except=" + extension,
@@ -213,6 +225,9 @@ try {
   assert.match(await whitespaceRetry.getAttribute("title"), /没有返回译文/);
   assert.deepEqual(calls.map(({ source }) => source).sort(),
     [messages.failure, messages.lead, messages.whitespace].sort());
+  await retry.evaluate((button) => button.click());
+  assert.equal(await retry.count(), 1, "a script-generated click cannot consume the retry button");
+  assert.equal(calls.filter(({ source }) => source === messages.failure).length, 1);
   await retry.click();
   await waitForText(translationAt("failure"), resultFor(messages.failure));
   await whitespaceRetry.click();
@@ -357,9 +372,47 @@ try {
   await expectEditableBlocked();
   await selectText(page, "#role-editor", "Text in");
   await expectEditableBlocked();
+  await selectText(page, "#search-editor", "Text in");
+  await expectEditableBlocked();
   await page.evaluate(() => { document.designMode = "on"; });
   await expectEditableBlocked();
   await page.evaluate(() => { document.designMode = "off"; });
+
+  async function expectRangeEditorBlocked() {
+    const state = await page.evaluate(() => ({
+      designMode: document.designMode,
+      focusedEditor: Boolean(document.activeElement?.matches("input,textarea,select,[role~='textbox'],[role~='searchbox']")),
+      hasText: Boolean(window.getSelection()?.toString().trim()),
+    }));
+    // Neither of the earlier editor checks should explain these outcomes.
+    assert.deepEqual(state, { designMode: "off", focusedEditor: false, hasText: true });
+    await expectEditableBlocked();
+  }
+
+  for (const select of [selectAcrossWidgetEditor, selectWithinWidgetEditor, selectAcrossVisibleInput]) {
+    await select(page);
+    await expectRangeEditorBlocked();
+  }
+
+  const crossesRoots = await page.evaluate(() => {
+    document.activeElement?.blur();
+    const start = document.createTextNode("Text outside the component. ");
+    const host = document.createElement("span");
+    const shadow = host.attachShadow({ mode: "closed" });
+    const field = document.createElement("input");
+    const end = document.createTextNode("Text inside the component.");
+    shadow.append(field, end);
+    document.body.append(start, host);
+    const selection = window.getSelection();
+    selection.setBaseAndExtent(start, 0, end, end.length);
+    const [range] = selection.getComposedRanges({ shadowRoots: [shadow] });
+    return range.startContainer.getRootNode() === document && range.endContainer.getRootNode() === shadow;
+  });
+  assert.equal(crossesRoots, true, "the fixture really selects across DOM roots");
+  await expectRangeEditorBlocked();
+
+  assert.equal(await focusTransparentInput(page), true);
+  await expectEditableBlocked();
 
   await page.evaluate(() => {
     document.activeElement?.blur();
@@ -386,6 +439,24 @@ try {
   await page.locator("#long-selection").evaluate((element) => element.remove());
   assert.equal(calls.length, beforeEditable);
 
+  async function expectSelectedTranslation(text) {
+    const before = calls.length;
+    await toggle();
+    assert.equal((await panel.waitForText(resultFor(text))).original, text);
+    assert.deepEqual(calls.slice(before).map(({ source }) => source), [text]);
+    await page.keyboard.press("Escape");
+    await panel.waitForClosed();
+  }
+
+  const checkboxText = "Read the checkbox instructions.";
+  await selectBesideNativeControls(page, checkboxText);
+  await expectSelectedTranslation(checkboxText);
+  for (const mode of ["open", "closed"]) {
+    const text = "Read-only text inside an " + mode + " component.";
+    await selectReadOnlyWidget(page, mode, text);
+    await expectSelectedTranslation(text);
+  }
+
   const formText = "Account preferences";
   await selectText(page, "#form-help", formText);
   await toggle();
@@ -394,6 +465,7 @@ try {
   await panel.waitForClosed();
   assert.equal(await page.locator(translated).count(), 0);
 
+  await page.locator("#lead").scrollIntoViewIfNeeded();
   await selectText(page, "#lead", " ");
   await toggle();
   await waitForText(translationAt("lead"), resultFor(messages.changed));
@@ -489,6 +561,55 @@ try {
     await toggle();
     await page.locator(translated).first().waitFor({ state: "detached", timeout: 12_000 });
   };
+
+  // A mounted route can be hidden while another main landmark is visible.
+  const previousSource = "阅读原来的帮助页。";
+  const currentSource = "请在导入前检查格式。";
+  const fallbackSource = "这段文章在窄屏显示。";
+  const routeStyle = await page.addStyleTag({ content: `
+    #current-route { display: contents; }
+    @media (max-width: 800px) {
+      #current-route { display: none; }
+    }
+  ` });
+  await page.evaluate(({ previous, current, fallback }) => {
+    document.body.innerHTML = [
+      '<main id="previous-route" lang="zh-CN" hidden><p id="previous-copy">' + previous + "</p></main>",
+      '<main id="current-route" lang="zh-CN"><p id="current-copy">' + current + "</p></main>",
+      '<article lang="zh-CN"><p id="outside-copy">' + fallback + "</p></article>",
+    ].join("");
+    window.getSelection()?.removeAllRanges();
+    document.activeElement?.blur();
+  }, { previous: previousSource, current: currentSource, fallback: fallbackSource });
+  const showRoute = (id) => page.evaluate((visibleId) => {
+    for (const landmark of document.querySelectorAll("body > main")) {
+      landmark.hidden = landmark.id !== visibleId;
+    }
+  }, id);
+  const beforeHiddenRoutes = calls.length;
+  await toggle();
+  await translationAt("current-copy").waitFor({ timeout: 12_000 });
+  await waitForText(translationAt("current-copy"), resultFor(currentSource));
+  assert.equal(await translationAt("previous-copy").count(), 0);
+  await showRoute("previous-route");
+  await translationAt("current-copy").waitFor({ state: "detached", timeout: 12_000 });
+  await waitForText(translationAt("previous-copy"), resultFor(previousSource));
+  await showRoute("current-route");
+  await translationAt("previous-copy").waitFor({ state: "detached", timeout: 12_000 });
+  await waitForText(translationAt("current-copy"), resultFor(currentSource));
+  assert.equal(await translationAt("outside-copy").count(), 0);
+  const viewport = page.viewportSize();
+  assert.ok(viewport && viewport.width > 800);
+  await page.setViewportSize({ ...viewport, width: 800 });
+  await waitForText(translationAt("outside-copy"), resultFor(fallbackSource));
+  await translationAt("current-copy").waitFor({ state: "detached", timeout: 12_000 });
+  await page.setViewportSize(viewport);
+  await translationAt("outside-copy").waitFor({ state: "detached", timeout: 12_000 });
+  await waitForText(translationAt("current-copy"), resultFor(currentSource));
+  await stopPageTranslation();
+  await routeStyle.evaluate((style) => style.remove());
+  assert.deepEqual(calls.slice(beforeHiddenRoutes).map(({ target, source }) => [target, source]),
+    [["English", currentSource], ["English", previousSource], ["English", fallbackSource]]);
 
   const english = "The town library opens at eight every morning. Readers can borrow books, reserve a quiet table, and ask the librarians for research help.";
   const spanish = "La biblioteca del barrio abre temprano cada mañana. Los lectores pueden pedir libros prestados, reservar una mesa y hablar con los bibliotecarios.";
@@ -593,12 +714,177 @@ try {
   }, tabId);
   assert.deepEqual(limits, { lru: true, unitBudget: true, oversizedDropped: true });
 
+  await saveLanguage("zh-CN");
+  const listSources = {
+    "nested-parent": "Read the setup guide.",
+    "nested-child": "Install the package.",
+    "nested-leaf": "Choose a local directory.",
+    "wrapped-paragraph": "Review the defaults.",
+    "wrapped-child": "Keep the current setting.",
+    "wrapped-list-label": "Read the deployment guide.",
+    "wrapped-list-child": "Keep the installer handy.",
+    "trailing-parent": "Complete the check. Then restart the application.",
+    "trailing-child": "Verify the port is open.",
+  };
+  await page.evaluate(() => {
+    window.getSelection()?.removeAllRanges();
+    document.activeElement?.blur();
+    document.body.innerHTML = [
+      '<main lang="en"><ol>',
+      '<li id="nested-parent"><a href="/setup">Read the setup guide</a>.<span hidden>Hidden list draft</span>',
+      '<ul id="nested-list"><li id="nested-child">Install the package.',
+      '<ol id="deep-list"><li id="nested-leaf">Choose a local directory.</li></ol></li></ul></li>',
+      '<li id="wrapped-parent"><p id="wrapped-paragraph">Review the defaults.</p>',
+      '<ul><li id="wrapped-child">Keep the current setting.</li></ul></li>',
+      '<li><div id="wrapped-list-label">Read the deployment guide.',
+      '<ul id="wrapped-list"><li id="wrapped-list-child">Keep the installer handy.</li></ul></div></li>',
+      '<li id="trailing-parent">Complete the check.<ul><li id="trailing-child">Verify the port is open.</li></ul>',
+      'Then restart the application.</li></ol></main>',
+    ].join("");
+  });
+  const beforeNested = calls.length;
+  await toggle();
+  await translationAt("nested-parent").waitFor({ timeout: 12_000 });
+  for (const [id, source] of Object.entries(listSources)) {
+    await waitForText(translationAt(id), resultFor(source));
+  }
+  assert.equal(await translationAt("nested-parent").evaluate((output) => output.nextSibling?.id), "nested-list");
+  assert.equal(await translationAt("nested-child").evaluate((output) => output.nextSibling?.id), "deep-list");
+  assert.equal(await translationAt("wrapped-parent").count(), 0);
+  assert.equal(await translationAt("wrapped-list-label").evaluate((output) => output.nextSibling?.id), "wrapped-list");
+  assert.equal(await translationAt("trailing-parent").evaluate((output) => output.previousSibling?.nodeValue),
+    "Then restart the application.");
+
+  const addedItem = "Download the latest archive.";
+  await page.locator("#nested-list").evaluate((list, source) => {
+    const additional = document.createElement("ol");
+    additional.id = "added-list";
+    const item = document.createElement("li");
+    item.id = "added-list-item";
+    item.textContent = source;
+    additional.append(item);
+    list.before(additional);
+  }, addedItem);
+  await waitForText(translationAt("added-list-item"), resultFor(addedItem));
+  assert.equal(await translationAt("nested-parent").evaluate((output) => output.nextSibling?.id), "added-list");
+  await stopPageTranslation();
+  assert.equal(await page.locator("#nested-parent > a").getAttribute("href"), "/setup");
+  assert.equal(await page.locator("#nested-parent > #nested-list > #nested-child > #deep-list > #nested-leaf").count(), 1);
+  assert.deepEqual(calls.slice(beforeNested).map(({ source }) => source).sort(),
+    [...Object.values(listSources), addedItem].sort());
+
+  const beforeCachedList = calls.length;
+  await toggle();
+  await waitForText(translationAt("nested-parent"), resultFor(listSources["nested-parent"]));
+  await waitForText(translationAt("added-list-item"), resultFor(addedItem));
+  assert.equal(await translationAt("nested-parent").evaluate((output) => output.nextSibling?.id), "added-list");
+  await stopPageTranslation();
+  assert.equal(calls.length, beforeCachedList);
+
   assert.ok(calls.every(({ method, model, hasAuthorization }) =>
     method === "POST" && model === "deepseek-flash" && hasAuthorization));
+
+  // BFCache restore must preserve the enabled state and its translations.
+  await saveLanguage("en");
+  const beforeBackForward = calls.length;
+  const backForwardSource = "返回本页后继续阅读这段正文。";
+  const waitForHistoryRestore = (count) => page.waitForFunction((expected) =>
+    window.__backForwardRestores === expected, count, { timeout: 12_000 });
+  const translationBadge = (expected) => worker.evaluate(async ({ tabId, expected }) => {
+    const deadline = Date.now() + 5_000;
+    let badge = await chrome.action.getBadgeText({ tabId });
+    while (badge !== expected && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      badge = await chrome.action.getBadgeText({ tabId });
+    }
+    return badge;
+  }, { tabId, expected });
+  await replaceParagraphs([{ id: "back-forward", text: backForwardSource, lang: "zh-CN" }]);
+  await page.evaluate(() => {
+    const spacer = document.createElement("div");
+    spacer.style.height = "1800px";
+    document.querySelector("main").prepend(spacer);
+    window.__backForwardRestores = 0;
+    window.addEventListener("pageshow", (event) => {
+      if (event.isTrusted && event.persisted) window.__backForwardRestores++;
+    });
+  });
+  await toggle();
+  await page.locator("#back-forward").scrollIntoViewIfNeeded();
+  await waitForText(translationAt("back-forward"), resultFor(backForwardSource));
+  assert.equal(await translationAt("back-forward").getAttribute("lang"), "en");
+  const evicted = await worker.evaluate(async ({ tabId, source }) => {
+    const [probe] = await chrome.scripting.executeScript({
+      target: { tabId },
+      args: [source],
+      func: (source) => {
+        const cache = globalThis.transformAgentTranslationCache;
+        const key = cache.key("en", source, "zh-cn");
+        const wasCached = cache.get(key) !== undefined;
+        // Simulate subsequent translations filling the cache on a long page.
+        cache.set("newer-first", "x".repeat(64_000));
+        cache.set("newer-second", "y".repeat(64_000));
+        return wasCached && cache.get(key) === undefined;
+      },
+    });
+    return probe.result;
+  }, { tabId, source: backForwardSource });
+  assert.equal(evicted, true, "the displayed translation has been evicted from the reuse cache");
+  const readingPosition = await page.evaluate(() => {
+    window.scrollTo(0, document.documentElement.scrollHeight);
+    return window.scrollY;
+  });
+  assert.ok(readingPosition > 0);
+  historyDestination.listen(0, "127.0.0.1");
+  await once(historyDestination, "listening");
+  const nextHistoryUrl = "http://127.0.0.1:" + historyDestination.address().port;
+  await page.goto(nextHistoryUrl);
+  assert.equal(await page.locator(translated).count(), 0);
+  assert.equal(await translationBadge(""), "");
+  await page.goBack({ waitUntil: "commit" });
+  await waitForHistoryRestore(1);
+  await translationAt("back-forward").waitFor({ timeout: 12_000 });
+  await waitForText(translationAt("back-forward"), resultFor(backForwardSource));
+  assert.equal(calls.length, beforeBackForward + 1, "history restore keeps the displayed translation without requesting it again");
+  assert.equal(await page.evaluate(() => window.scrollY), readingPosition, "restoring translation preserves the reading position");
+  assert.equal(await translationBadge("译"), "译");
+
+  const outputSurvived = await translationAt("back-forward").evaluate((output) => {
+    window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));
+    window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+    return output.isConnected;
+  });
+  assert.equal(outputSurvived, true, "page scripts cannot suspend translation");
+
+  const afterHistorySource = "恢复后新增的内容也可以继续翻译。";
+  await page.evaluate((source) => {
+    const paragraph = document.createElement("p");
+    paragraph.id = "after-history";
+    paragraph.lang = "zh-CN";
+    paragraph.textContent = source;
+    document.querySelector("main").append(paragraph);
+  }, afterHistorySource);
+  await waitForText(translationAt("after-history"), resultFor(afterHistorySource));
+
+  await stopPageTranslation();
+  await page.goForward({ waitUntil: "commit" });
+  assert.equal(await page.locator(translated).count(), 0);
+  await page.goBack({ waitUntil: "commit" });
+  await waitForHistoryRestore(2);
+  assert.equal(await page.locator(translated).count(), 0);
+  assert.equal(await translationBadge(""), "");
+  await toggle();
+  await waitForText(translationAt("after-history"), resultFor(afterHistorySource));
+  await waitForText(translationAt("back-forward"), resultFor(backForwardSource));
+  await stopPageTranslation();
+  assert.deepEqual(calls.slice(beforeBackForward).map(({ target, source }) => [target, source]),
+    [["English", backForwardSource], ["English", afterHistorySource], ["English", backForwardSource]]);
+
   console.log("Chromium extension integration passed");
 } finally {
   capacityRequests.resolve();
   sharedResponse.resolve();
   await context?.close();
+  if (historyDestination.listening) await new Promise((resolve) => historyDestination.close(resolve));
   await new Promise((resolve) => server.close(resolve));
 }
