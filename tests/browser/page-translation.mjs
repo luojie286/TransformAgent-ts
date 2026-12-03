@@ -4,6 +4,14 @@ import { createServer } from "node:http";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
 import { selectionPanel } from "./selection-panel.mjs";
+import {
+  focusTransparentInput,
+  selectAcrossVisibleInput,
+  selectAcrossWidgetEditor,
+  selectBesideNativeControls,
+  selectReadOnlyWidget,
+  selectWithinWidgetEditor,
+} from "./selection-fixtures.mjs";
 
 const extension = fileURLToPath(new URL("../../dist/browser-extension", import.meta.url));
 const translated = "[data-transformagent-translation]";
@@ -33,6 +41,7 @@ const html = [
     inputTypes.map((type) => '<input id="field-' + type + '" type="' + type + '">').join("") + "</form>",
   '<div id="editable" contenteditable>Draft text in an editable area.</div>',
   '<div id="role-editor" role="textbox" tabindex="0">Text in an ARIA editor.</div>',
+  '<div id="search-editor" role="searchbox" tabindex="0">Text in a search editor.</div>',
   '<p id="failure">' + messages.failure + "</p>",
   '<p id="whitespace">' + messages.whitespace + "</p>",
   '<div style="height:1800px"></div>',
@@ -40,17 +49,19 @@ const html = [
   "</main>",
 ].join("\n");
 
-const server = createServer((request, response) => {
+function serveFixture(_request, response) {
   response.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
   response.end(html);
-});
+}
+const server = createServer(serveFixture);
+const historyDestination = createServer(serveFixture);
 async function waitForText(locator, text) {
   await locator.filter({ hasText: text }).waitFor({ timeout: 12_000 });
   assert.equal(await locator.textContent(), text);
 }
 
 const selectText = (page, selector, text) => page.locator(selector).evaluate((element, value) => {
-  if (element.isContentEditable || element.getAttribute("role") === "textbox") element.focus();
+  if (element.isContentEditable || element.matches("[role~='textbox'],[role~='searchbox']")) element.focus();
   else document.activeElement?.blur();
   const node = element.firstChild;
   const start = node.textContent.indexOf(value);
@@ -72,6 +83,7 @@ try {
   context = await chromium.launchPersistentContext("", {
     channel: "chromium",
     headless: true,
+    ignoreDefaultArgs: ["--disable-back-forward-cache"],
     args: [
       "--enable-unsafe-extension-debugging",
       "--disable-extensions-except=" + extension,
@@ -213,6 +225,9 @@ try {
   assert.match(await whitespaceRetry.getAttribute("title"), /没有返回译文/);
   assert.deepEqual(calls.map(({ source }) => source).sort(),
     [messages.failure, messages.lead, messages.whitespace].sort());
+  await retry.evaluate((button) => button.click());
+  assert.equal(await retry.count(), 1, "a script-generated click cannot consume the retry button");
+  assert.equal(calls.filter(({ source }) => source === messages.failure).length, 1);
   await retry.click();
   await waitForText(translationAt("failure"), resultFor(messages.failure));
   await whitespaceRetry.click();
@@ -357,9 +372,47 @@ try {
   await expectEditableBlocked();
   await selectText(page, "#role-editor", "Text in");
   await expectEditableBlocked();
+  await selectText(page, "#search-editor", "Text in");
+  await expectEditableBlocked();
   await page.evaluate(() => { document.designMode = "on"; });
   await expectEditableBlocked();
   await page.evaluate(() => { document.designMode = "off"; });
+
+  async function expectRangeEditorBlocked() {
+    const state = await page.evaluate(() => ({
+      designMode: document.designMode,
+      focusedEditor: Boolean(document.activeElement?.matches("input,textarea,select,[role~='textbox'],[role~='searchbox']")),
+      hasText: Boolean(window.getSelection()?.toString().trim()),
+    }));
+    // Neither of the earlier editor checks should explain these outcomes.
+    assert.deepEqual(state, { designMode: "off", focusedEditor: false, hasText: true });
+    await expectEditableBlocked();
+  }
+
+  for (const select of [selectAcrossWidgetEditor, selectWithinWidgetEditor, selectAcrossVisibleInput]) {
+    await select(page);
+    await expectRangeEditorBlocked();
+  }
+
+  const crossesRoots = await page.evaluate(() => {
+    document.activeElement?.blur();
+    const start = document.createTextNode("Text outside the component. ");
+    const host = document.createElement("span");
+    const shadow = host.attachShadow({ mode: "closed" });
+    const field = document.createElement("input");
+    const end = document.createTextNode("Text inside the component.");
+    shadow.append(field, end);
+    document.body.append(start, host);
+    const selection = window.getSelection();
+    selection.setBaseAndExtent(start, 0, end, end.length);
+    const [range] = selection.getComposedRanges({ shadowRoots: [shadow] });
+    return range.startContainer.getRootNode() === document && range.endContainer.getRootNode() === shadow;
+  });
+  assert.equal(crossesRoots, true, "the fixture really selects across DOM roots");
+  await expectRangeEditorBlocked();
+
+  assert.equal(await focusTransparentInput(page), true);
+  await expectEditableBlocked();
 
   await page.evaluate(() => {
     document.activeElement?.blur();
@@ -386,6 +439,24 @@ try {
   await page.locator("#long-selection").evaluate((element) => element.remove());
   assert.equal(calls.length, beforeEditable);
 
+  async function expectSelectedTranslation(text) {
+    const before = calls.length;
+    await toggle();
+    assert.equal((await panel.waitForText(resultFor(text))).original, text);
+    assert.deepEqual(calls.slice(before).map(({ source }) => source), [text]);
+    await page.keyboard.press("Escape");
+    await panel.waitForClosed();
+  }
+
+  const checkboxText = "Read the checkbox instructions.";
+  await selectBesideNativeControls(page, checkboxText);
+  await expectSelectedTranslation(checkboxText);
+  for (const mode of ["open", "closed"]) {
+    const text = "Read-only text inside an " + mode + " component.";
+    await selectReadOnlyWidget(page, mode, text);
+    await expectSelectedTranslation(text);
+  }
+
   const formText = "Account preferences";
   await selectText(page, "#form-help", formText);
   await toggle();
@@ -394,6 +465,7 @@ try {
   await panel.waitForClosed();
   assert.equal(await page.locator(translated).count(), 0);
 
+  await page.locator("#lead").scrollIntoViewIfNeeded();
   await selectText(page, "#lead", " ");
   await toggle();
   await waitForText(translationAt("lead"), resultFor(messages.changed));
@@ -657,10 +729,108 @@ try {
 
   assert.ok(calls.every(({ method, model, hasAuthorization }) =>
     method === "POST" && model === "deepseek-flash" && hasAuthorization));
+
+  // BFCache restore must preserve the enabled state and its translations.
+  await saveLanguage("en");
+  const beforeBackForward = calls.length;
+  const backForwardSource = "返回本页后继续阅读这段正文。";
+  const waitForHistoryRestore = (count) => page.waitForFunction((expected) =>
+    window.__backForwardRestores === expected, count, { timeout: 12_000 });
+  const translationBadge = (expected) => worker.evaluate(async ({ tabId, expected }) => {
+    const deadline = Date.now() + 5_000;
+    let badge = await chrome.action.getBadgeText({ tabId });
+    while (badge !== expected && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      badge = await chrome.action.getBadgeText({ tabId });
+    }
+    return badge;
+  }, { tabId, expected });
+  await replaceParagraphs([{ id: "back-forward", text: backForwardSource, lang: "zh-CN" }]);
+  await page.evaluate(() => {
+    const spacer = document.createElement("div");
+    spacer.style.height = "1800px";
+    document.querySelector("main").prepend(spacer);
+    window.__backForwardRestores = 0;
+    window.addEventListener("pageshow", (event) => {
+      if (event.isTrusted && event.persisted) window.__backForwardRestores++;
+    });
+  });
+  await toggle();
+  await page.locator("#back-forward").scrollIntoViewIfNeeded();
+  await waitForText(translationAt("back-forward"), resultFor(backForwardSource));
+  assert.equal(await translationAt("back-forward").getAttribute("lang"), "en");
+  const evicted = await worker.evaluate(async ({ tabId, source }) => {
+    const [probe] = await chrome.scripting.executeScript({
+      target: { tabId },
+      args: [source],
+      func: (source) => {
+        const cache = globalThis.transformAgentTranslationCache;
+        const key = cache.key("en", source, "zh-cn");
+        const wasCached = cache.get(key) !== undefined;
+        // Simulate subsequent translations filling the cache on a long page.
+        cache.set("newer-first", "x".repeat(64_000));
+        cache.set("newer-second", "y".repeat(64_000));
+        return wasCached && cache.get(key) === undefined;
+      },
+    });
+    return probe.result;
+  }, { tabId, source: backForwardSource });
+  assert.equal(evicted, true, "the displayed translation has been evicted from the reuse cache");
+  const readingPosition = await page.evaluate(() => {
+    window.scrollTo(0, document.documentElement.scrollHeight);
+    return window.scrollY;
+  });
+  assert.ok(readingPosition > 0);
+  historyDestination.listen(0, "127.0.0.1");
+  await once(historyDestination, "listening");
+  const nextHistoryUrl = "http://127.0.0.1:" + historyDestination.address().port;
+  await page.goto(nextHistoryUrl);
+  assert.equal(await page.locator(translated).count(), 0);
+  assert.equal(await translationBadge(""), "");
+  await page.goBack({ waitUntil: "commit" });
+  await waitForHistoryRestore(1);
+  await translationAt("back-forward").waitFor({ timeout: 12_000 });
+  await waitForText(translationAt("back-forward"), resultFor(backForwardSource));
+  assert.equal(calls.length, beforeBackForward + 1, "history restore keeps the displayed translation without requesting it again");
+  assert.equal(await page.evaluate(() => window.scrollY), readingPosition, "restoring translation preserves the reading position");
+  assert.equal(await translationBadge("译"), "译");
+
+  const outputSurvived = await translationAt("back-forward").evaluate((output) => {
+    window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));
+    window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+    return output.isConnected;
+  });
+  assert.equal(outputSurvived, true, "page scripts cannot suspend translation");
+
+  const afterHistorySource = "恢复后新增的内容也可以继续翻译。";
+  await page.evaluate((source) => {
+    const paragraph = document.createElement("p");
+    paragraph.id = "after-history";
+    paragraph.lang = "zh-CN";
+    paragraph.textContent = source;
+    document.querySelector("main").append(paragraph);
+  }, afterHistorySource);
+  await waitForText(translationAt("after-history"), resultFor(afterHistorySource));
+
+  await stopPageTranslation();
+  await page.goForward({ waitUntil: "commit" });
+  assert.equal(await page.locator(translated).count(), 0);
+  await page.goBack({ waitUntil: "commit" });
+  await waitForHistoryRestore(2);
+  assert.equal(await page.locator(translated).count(), 0);
+  assert.equal(await translationBadge(""), "");
+  await toggle();
+  await waitForText(translationAt("after-history"), resultFor(afterHistorySource));
+  await waitForText(translationAt("back-forward"), resultFor(backForwardSource));
+  await stopPageTranslation();
+  assert.deepEqual(calls.slice(beforeBackForward).map(({ target, source }) => [target, source]),
+    [["English", backForwardSource], ["English", afterHistorySource], ["English", backForwardSource]]);
+
   console.log("Chromium extension integration passed");
 } finally {
   capacityRequests.resolve();
   sharedResponse.resolve();
   await context?.close();
+  if (historyDestination.listening) await new Promise((resolve) => historyDestination.close(resolve));
   await new Promise((resolve) => server.close(resolve));
 }

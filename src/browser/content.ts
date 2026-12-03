@@ -137,21 +137,40 @@
         attributes: true,
         attributeFilter: ["hidden", "aria-hidden", "contenteditable", "translate", "lang", "role", "style", "class"],
       });
+      // The page may have changed around navigation. Revalidate retained
+      // paragraphs and wait for fresh intersection data before sending jobs.
+      for (const element of this.paragraphs.keys()) {
+        this.dirtyBlocks.add(element);
+        this.intersection.observe(element);
+      }
       this.scan();
     }
 
-    stop(): void {
+    suspend(): void {
       clearTimeout(this.timer);
+      this.timer = undefined;
       this.mutations.disconnect();
       this.intersection.disconnect();
+      this.intersection.takeRecords();
       const port = this.port;
       this.port = null;
       port?.disconnect();
-      for (const paragraph of this.paragraphs.values()) paragraph.output?.remove();
+      // Keep rendered results and their layout in the cached document, even
+      // when those results have aged out of the translation reuse cache.
+      for (const paragraph of this.paragraphs.values()) {
+        paragraph.pending = null;
+        paragraph.nearby = false;
+      }
       this.requests.clear();
-      this.paragraphs.clear();
       this.dirtyBlocks.clear();
       this.dirtySubtrees.clear();
+      this.roots = [];
+    }
+
+    stop(): void {
+      this.suspend();
+      for (const paragraph of this.paragraphs.values()) paragraph.output?.remove();
+      this.paragraphs.clear();
     }
 
     private invalidate(records: MutationRecord[]): void {
@@ -373,6 +392,7 @@
   }
 
   let page: PageTranslation | null = null;
+  let suspendedPage: PageTranslation | null = null;
   chrome.runtime.onMessage.addListener((command: PageTranslationCommand, sender, respond) => {
     if (sender.id !== chrome.runtime.id || command.type !== "toggle-page") return;
     let status: PageTranslationStatus;
@@ -393,9 +413,23 @@
     }
     respond(status);
   });
-  addEventListener("pagehide", () => {
+  // Only the browser can suspend or restore an enabled translation session.
+  addEventListener("pagehide", (event) => {
+    if (!event.isTrusted) return;
     globalThis.transformAgentSelection?.close();
-    page?.stop();
+    suspendedPage = event.persisted ? page : null;
+    if (event.persisted) page?.suspend();
+    else page?.stop();
     page = null;
+  });
+  addEventListener("pageshow", (event) => {
+    if (!event.isTrusted || !event.persisted) return;
+    const restored = suspendedPage;
+    suspendedPage = null;
+    if (page || !restored) return;
+    page = restored;
+    page.start();
+    const notice: PageTranslationNotice = { type: "page-resumed" };
+    void chrome.runtime.sendMessage(notice).catch(() => {});
   });
 })();
