@@ -947,6 +947,55 @@ try {
   assert.deepEqual(tableRequests.map(({ source }) => source).sort(),
     ["Installation resources", ...Object.values(tableSources), "Supported configurations", newCellText].sort());
 
+  // Exercise the same markup on GitHub and on a regular website.
+  await saveLanguage("zh-CN");
+  const directoryFixture = [
+    '<!doctype html><meta charset="utf-8"><main lang="en">',
+    '<h2 id="folders-and-files" data-testid="screen-reader-heading">Folders and files</h2>',
+    '<table id="github-directory-table" aria-labelledby="folders-and-files">',
+    '<thead><tr><th id="github-directory-name-header">File name</th>',
+    '<th id="github-directory-commit-header">Last commit</th></tr></thead>',
+    '<tbody><tr><td id="github-directory-file"><a href="/docs">docs</a></td>',
+    '<td id="github-directory-commit">Refresh the setup notes.</td></tr></tbody></table>',
+    '<article class="markdown-body"><table aria-labelledby="folders-and-files"><tbody>',
+    '<tr><td id="github-readme-cell">Install the project.</td></tr>',
+    '</tbody></table></article></main>',
+  ].join("");
+  const directorySources = {
+    "folders-and-files": "Folders and files",
+    "github-directory-name-header": "File name",
+    "github-directory-commit-header": "Last commit",
+    "github-directory-file": "docs",
+    "github-directory-commit": "Refresh the setup notes.",
+  };
+  const readmeCell = "Install the project.";
+  for (const [url, translatesDirectory] of [
+    ["https://github.com/transformagent-test/fixture", false],
+    ["https://example.test/transformagent-fixture", true],
+  ]) {
+    await context.route(url, (route) => route.fulfill({
+      contentType: "text/html; charset=utf-8",
+      body: directoryFixture,
+    }));
+    await page.goto(url);
+    const beforeDirectory = calls.length;
+    await toggle();
+    // The README table uses the same label to exercise the Markdown boundary.
+    await waitForText(translationAt("github-readme-cell"), resultFor(readmeCell));
+    if (translatesDirectory) {
+      for (const [id, source] of Object.entries(directorySources)) {
+        await waitForText(translationAt(id), resultFor(source));
+      }
+    } else {
+      assert.equal(await page.locator("#github-directory-table " + translated).count(), 0,
+        "GitHub repository file list should stay in its original language");
+      assert.equal(await translationAt("folders-and-files").count(), 0);
+    }
+    await stopPageTranslation();
+    const expectedSources = translatesDirectory ? [readmeCell, ...Object.values(directorySources)] : [readmeCell];
+    assert.deepEqual(calls.slice(beforeDirectory).map(({ source }) => source).sort(), expectedSources.sort());
+  }
+
   console.log("Chromium extension integration passed");
 } finally {
   capacityRequests.resolve();

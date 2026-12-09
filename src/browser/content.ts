@@ -14,6 +14,11 @@
     "nav", "aside", "footer", "[role='navigation']", "[role='menu']", "[role='dialog']",
     "form", "button", "input", "textarea", "select", "pre", "script", "style", "template",
     "[contenteditable]:not([contenteditable='false'])", "[translate='no']", "[hidden]", "[aria-hidden='true']",
+    // GitHub renders its repository navigation as a native table too.
+    ...(location.hostname === "github.com" ? [
+      "#folders-and-files[data-testid='screen-reader-heading']",
+      "table[aria-labelledby~='folders-and-files']:not(.markdown-body *)",
+    ] : []),
   ].join(",");
   const EXCLUDED_BLOCKS = `${EXCLUDED},a`;
   const MAX_CONCURRENT = 2;
