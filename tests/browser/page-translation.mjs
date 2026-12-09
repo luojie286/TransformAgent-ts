@@ -996,6 +996,69 @@ try {
     assert.deepEqual(calls.slice(beforeDirectory).map(({ source }) => source).sort(), expectedSources.sort());
   }
 
+  // Hold the first two requests so the ordering assertion is independent of latency.
+  await saveLanguage("zh-CN");
+  const priorityFixture = {
+    "cells": [
+      "Queue fixture North",
+      "Queue fixture Amber",
+      "Queue fixture Delta",
+      "Queue fixture Harbor"
+    ],
+    "visible": "Queue fixture: the quiet harbor train arrives on time."
+  };
+  await page.setViewportSize({ width: 1100, height: 680 });
+  const priorityBounds = await page.evaluate(({ cells, visible }) => {
+    document.body.innerHTML = [
+      '<main lang="en"><div style="height:460px"></div>',
+      '<table id="priority-prefetch" style="width:100%;table-layout:fixed"><tbody><tr>',
+      ...cells.map((text, index) => '<td id="priority-cell-' + index + '" style="height:36px">' + text + "</td>"),
+      '</tr></tbody></table><div style="height:155px"></div><p id="priority-visible">' + visible + "</p>",
+      '<div style="height:1200px"></div></main>',
+    ].join("");
+    window.scrollTo(0, 600);
+    return {
+      tableBottom: document.querySelector("#priority-prefetch").getBoundingClientRect().bottom,
+      visibleTop: document.querySelector("#priority-visible").getBoundingClientRect().top,
+      viewportHeight: window.innerHeight,
+    };
+  }, priorityFixture);
+  assert.ok(priorityBounds.tableBottom < 0 && priorityBounds.tableBottom > -240);
+  assert.ok(priorityBounds.visibleTop >= 0 && priorityBounds.visibleTop < priorityBounds.viewportHeight);
+
+  const prioritySources = new Set([priorityFixture.visible, ...priorityFixture.cells]);
+  const firstWave = Promise.withResolvers();
+  const releaseWave = Promise.withResolvers();
+  const received = [];
+  const endpoint = "https://api.deepseek.com/**";
+  const holdPriorityRequest = async (route) => {
+    const source = route.request().postDataJSON().messages.find(({ role }) => role === "user").content;
+    if (prioritySources.has(source)) {
+      received.push(source);
+      if (received.length === 2) firstWave.resolve(received.slice());
+      await releaseWave.promise;
+    }
+    await route.fallback();
+  };
+  await context.route(endpoint, holdPriorityRequest);
+  const beforePriority = calls.length;
+  const priorityTimeout = setTimeout(() => firstWave.reject(new Error("Initial viewport requests did not arrive")), 12_000);
+  try {
+    const [, firstSources] = await Promise.all([toggle(), firstWave.promise]);
+    assert.ok(firstSources.includes(priorityFixture.visible), "Visible text should start in the first translation wave");
+    releaseWave.resolve();
+    await waitForText(translationAt("priority-visible"), resultFor(priorityFixture.visible));
+    for (const [index, source] of priorityFixture.cells.entries()) {
+      await waitForText(translationAt("priority-cell-" + index), resultFor(source));
+    }
+    await stopPageTranslation();
+    assert.deepEqual(calls.slice(beforePriority).map(({ source }) => source).sort(), [...prioritySources].sort());
+  } finally {
+    clearTimeout(priorityTimeout);
+    releaseWave.resolve();
+    await context.unroute(endpoint, holdPriorityRequest);
+  }
+
   console.log("Chromium extension integration passed");
 } finally {
   capacityRequests.resolve();

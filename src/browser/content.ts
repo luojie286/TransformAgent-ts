@@ -326,39 +326,60 @@
     }
 
     private translateNearby(): void {
+      const prefetch: Array<[HTMLElement, Paragraph]> = [];
       for (const [element, paragraph] of this.paragraphs) {
-        if (!paragraph.nearby || paragraph.pending !== null || paragraph.output || paragraph.skipped) continue;
-        const cacheKey = cache.key(this.targetLanguage, paragraph.source, paragraph.sourceLanguage);
-        const cached = cache.get(cacheKey);
-        // There are at most two active requests, so no second index is needed.
-        const existing = Array.from(this.requests.values()).find((request) => request.cacheKey === cacheKey);
-        if (cached === undefined && !existing && this.requests.size >= MAX_CONCURRENT) continue;
-        if (!this.inScope(element) || !element.getClientRects().length || getComputedStyle(element).visibility !== "visible") continue;
-        const source = readSource(element);
-        if (source?.text !== paragraph.source || languageOf(element) !== paragraph.sourceLanguage) {
-          this.scheduleScan(element);
-          continue;
+        if (this.translateParagraph(element, paragraph, false) === "prefetch") {
+          prefetch.push([element, paragraph]);
         }
+      }
+      for (const [element, paragraph] of prefetch) {
+        this.translateParagraph(element, paragraph, true);
+      }
+    }
 
-        if (cached !== undefined) {
-          this.showResult(element, paragraph, { translation: cached }, source.before);
-          continue;
+    private translateParagraph(
+      element: HTMLElement,
+      paragraph: Paragraph,
+      allowPrefetch: boolean,
+    ): "prefetch" | void {
+      if (!paragraph.nearby || paragraph.pending !== null || paragraph.output || paragraph.skipped) return;
+      const cacheKey = cache.key(this.targetLanguage, paragraph.source, paragraph.sourceLanguage);
+      const cached = cache.get(cacheKey);
+      // There are at most two active requests, so no second index is needed.
+      const existing = Array.from(this.requests.values()).find((request) => request.cacheKey === cacheKey);
+      if (cached === undefined && !existing) {
+        if (this.requests.size >= MAX_CONCURRENT) return;
+        // Only new requests compete with the text the reader can see.
+        if (!allowPrefetch) {
+          const { top, bottom, left, right } = element.getBoundingClientRect();
+          if (bottom <= 0 || top >= window.innerHeight || right <= 0 || left >= window.innerWidth) return "prefetch";
         }
-        if (existing) {
-          existing.elements.add(element);
-          paragraph.pending = existing.id;
-          continue;
-        }
+      }
+      if (!this.inScope(element) || !element.getClientRects().length || getComputedStyle(element).visibility !== "visible") return;
+      const source = readSource(element);
+      if (source?.text !== paragraph.source || languageOf(element) !== paragraph.sourceLanguage) {
+        this.scheduleScan(element);
+        return;
+      }
 
-        const id = this.nextId++;
-        paragraph.pending = id;
-        this.requests.set(id, { id, cacheKey, elements: new Set([element]) });
-        if (!this.send({
-          type: "translate", id, text: paragraph.source,
-          targetLanguage: this.targetLanguage, sourceLanguage: paragraph.sourceLanguage,
-        })) {
-          this.receive({ id, error: "无法连接扩展服务。" }, false);
-        }
+      if (cached !== undefined) {
+        this.showResult(element, paragraph, { translation: cached }, source.before);
+        return;
+      }
+      if (existing) {
+        existing.elements.add(element);
+        paragraph.pending = existing.id;
+        return;
+      }
+
+      const id = this.nextId++;
+      paragraph.pending = id;
+      this.requests.set(id, { id, cacheKey, elements: new Set([element]) });
+      if (!this.send({
+        type: "translate", id, text: paragraph.source,
+        targetLanguage: this.targetLanguage, sourceLanguage: paragraph.sourceLanguage,
+      })) {
+        this.receive({ id, error: "无法连接扩展服务。" }, false);
       }
     }
 
