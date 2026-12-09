@@ -880,6 +880,223 @@ try {
   assert.deepEqual(calls.slice(beforeBackForward).map(({ target, source }) => [target, source]),
     [["English", backForwardSource], ["English", afterHistorySource], ["English", backForwardSource]]);
 
+  // GitHub-style Markdown tables keep their native cells and original markup.
+  await saveLanguage("zh-CN");
+  await page.evaluate(() => {
+    window.getSelection()?.removeAllRanges();
+    document.activeElement?.blur();
+    document.body.innerHTML = [
+      '<main lang="en"><article id="issue-table-fixture" class="markdown-body">',
+      '<h2 id="issue-table-title">Installation resources</h2>',
+      '<table id="issue-readme-table"><caption id="issue-table-caption">Deployment matrix</caption>',
+      '<thead><tr><th id="issue-table-header" scope="col">Feature</th><th scope="col">#</th></tr></thead>',
+      '<tbody><tr><td id="issue-table-cell" style="text-align:right">',
+      '<a href="/guide"><strong>Read the install guide</strong></a> before <em>setup</em>.',
+      '<span hidden>Hidden note</span></td><td id="issue-table-number" rowspan="2">42</td></tr>',
+      '<tr><th id="issue-table-row-header" scope="row">Additional guides</th></tr>',
+      '<tr><td id="issue-rich-cell" colspan="2">Package notes',
+      '<p id="issue-cell-paragraph">Works offline after setup.</p></td></tr></tbody></table>',
+      '<ul><li>Supported configurations<div id="issue-list-table-wrap"><table><tbody>',
+      '<tr><td id="issue-list-cell">Choose local installation.</td></tr>',
+      '</tbody></table></div></li></ul></article></main>',
+    ].join("");
+    window.scrollTo(0, 0);
+  });
+  const tableArticle = page.locator("#issue-table-fixture");
+  const originalTableMarkup = await tableArticle.innerHTML();
+  const beforeTable = calls.length;
+  await toggle();
+  await waitForText(translationAt("issue-table-title"), resultFor("Installation resources"));
+  await translationAt("issue-table-header").waitFor({ timeout: 12_000 });
+  const tableSources = {
+    "issue-table-caption": "Deployment matrix",
+    "issue-table-header": "Feature",
+    "issue-table-cell": "Read the install guide before setup.",
+    "issue-table-row-header": "Additional guides",
+    "issue-rich-cell": "Package notes",
+    "issue-cell-paragraph": "Works offline after setup.",
+    "issue-list-cell": "Choose local installation.",
+  };
+  for (const [id, source] of Object.entries(tableSources)) {
+    await waitForText(translationAt(id), resultFor(source));
+  }
+  const listOutput = page.locator("#issue-list-table-wrap > " + translated);
+  await waitForText(listOutput, resultFor("Supported configurations"));
+  assert.equal(await listOutput.evaluate((output) => output.nextElementSibling?.localName), "table");
+  assert.equal(await translationAt("issue-table-number").count(), 0);
+  assert.equal(await translationAt("issue-table-cell").locator("b").count(), 0);
+  const preservedTableMarkup = await tableArticle.evaluate((article, selector) => {
+    const copy = article.cloneNode(true);
+    for (const output of copy.querySelectorAll(selector)) output.remove();
+    return copy.innerHTML;
+  }, translated);
+  assert.equal(preservedTableMarkup, originalTableMarkup);
+
+  const newCellText = "Keep the existing configuration.";
+  await page.locator("#issue-readme-table > tbody").evaluate((body, text) => {
+    const cell = body.insertRow().insertCell();
+    cell.id = "issue-added-cell";
+    cell.colSpan = 2;
+    cell.textContent = text;
+  }, newCellText);
+  await waitForText(translationAt("issue-added-cell"), resultFor(newCellText));
+  await stopPageTranslation();
+  assert.equal(await tableArticle.locator(translated).count(), 0);
+  const tableRequests = calls.slice(beforeTable);
+  assert.ok(tableRequests.every(({ target }) => target === "Simplified Chinese"));
+  assert.deepEqual(tableRequests.map(({ source }) => source).sort(),
+    ["Installation resources", ...Object.values(tableSources), "Supported configurations", newCellText].sort());
+
+  // Exercise the same markup on GitHub and on a regular website.
+  await saveLanguage("zh-CN");
+  const directoryFixture = [
+    '<!doctype html><meta charset="utf-8"><main lang="en">',
+    '<h2 id="folders-and-files" data-testid="screen-reader-heading">Folders and files</h2>',
+    '<table id="github-directory-table" aria-labelledby="folders-and-files">',
+    '<thead><tr><th id="github-directory-name-header">File name</th>',
+    '<th id="github-directory-commit-header">Last commit</th></tr></thead>',
+    '<tbody><tr><td id="github-directory-file"><a href="/docs">docs</a></td>',
+    '<td id="github-directory-commit">Refresh the setup notes.</td></tr></tbody></table>',
+    '<article class="markdown-body"><table aria-labelledby="folders-and-files"><tbody>',
+    '<tr><td id="github-readme-cell">Install the project.</td></tr>',
+    '</tbody></table></article></main>',
+  ].join("");
+  const directorySources = {
+    "folders-and-files": "Folders and files",
+    "github-directory-name-header": "File name",
+    "github-directory-commit-header": "Last commit",
+    "github-directory-file": "docs",
+    "github-directory-commit": "Refresh the setup notes.",
+  };
+  const readmeCell = "Install the project.";
+  for (const [url, translatesDirectory] of [
+    ["https://github.com/transformagent-test/fixture", false],
+    ["https://example.test/transformagent-fixture", true],
+  ]) {
+    await context.route(url, (route) => route.fulfill({
+      contentType: "text/html; charset=utf-8",
+      body: directoryFixture,
+    }));
+    await page.goto(url);
+    const beforeDirectory = calls.length;
+    await toggle();
+    // The README table uses the same label to exercise the Markdown boundary.
+    await waitForText(translationAt("github-readme-cell"), resultFor(readmeCell));
+    if (translatesDirectory) {
+      for (const [id, source] of Object.entries(directorySources)) {
+        await waitForText(translationAt(id), resultFor(source));
+      }
+    } else {
+      assert.equal(await page.locator("#github-directory-table " + translated).count(), 0,
+        "GitHub repository file list should stay in its original language");
+      assert.equal(await translationAt("folders-and-files").count(), 0);
+    }
+    await stopPageTranslation();
+    const expectedSources = translatesDirectory ? [readmeCell, ...Object.values(directorySources)] : [readmeCell];
+    assert.deepEqual(calls.slice(beforeDirectory).map(({ source }) => source).sort(), expectedSources.sort());
+  }
+
+  // Hold the first two requests so the ordering assertion is independent of latency.
+  await saveLanguage("zh-CN");
+  const priorityFixture = {
+    "cells": [
+      "Queue fixture North",
+      "Queue fixture Amber",
+      "Queue fixture Delta",
+      "Queue fixture Harbor"
+    ],
+    "visible": "Queue fixture: the quiet harbor train arrives on time."
+  };
+  await page.setViewportSize({ width: 1100, height: 680 });
+  const priorityBounds = await page.evaluate(({ cells, visible }) => {
+    document.body.innerHTML = [
+      '<main lang="en"><div style="height:460px"></div>',
+      '<table id="priority-prefetch" style="width:100%;table-layout:fixed"><tbody><tr>',
+      ...cells.map((text, index) => '<td id="priority-cell-' + index + '" style="height:36px">' + text + "</td>"),
+      '</tr></tbody></table><div style="height:155px"></div><p id="priority-visible">' + visible + "</p>",
+      '<div style="height:1200px"></div></main>',
+    ].join("");
+    window.scrollTo(0, 600);
+    return {
+      tableBottom: document.querySelector("#priority-prefetch").getBoundingClientRect().bottom,
+      visibleTop: document.querySelector("#priority-visible").getBoundingClientRect().top,
+      viewportHeight: window.innerHeight,
+    };
+  }, priorityFixture);
+  assert.ok(priorityBounds.tableBottom < 0 && priorityBounds.tableBottom > -240);
+  assert.ok(priorityBounds.visibleTop >= 0 && priorityBounds.visibleTop < priorityBounds.viewportHeight);
+
+  const prioritySources = new Set([priorityFixture.visible, ...priorityFixture.cells]);
+  const firstWave = Promise.withResolvers();
+  const releaseWave = Promise.withResolvers();
+  const received = [];
+  const endpoint = "https://api.deepseek.com/**";
+  const holdPriorityRequest = async (route) => {
+    const source = route.request().postDataJSON().messages.find(({ role }) => role === "user").content;
+    if (prioritySources.has(source)) {
+      received.push(source);
+      if (received.length === 2) firstWave.resolve(received.slice());
+      await releaseWave.promise;
+    }
+    await route.fallback();
+  };
+  await context.route(endpoint, holdPriorityRequest);
+  const beforePriority = calls.length;
+  const priorityTimeout = setTimeout(() => firstWave.reject(new Error("Initial viewport requests did not arrive")), 12_000);
+  try {
+    const [, firstSources] = await Promise.all([toggle(), firstWave.promise]);
+    assert.ok(firstSources.includes(priorityFixture.visible), "Visible text should start in the first translation wave");
+    releaseWave.resolve();
+    await waitForText(translationAt("priority-visible"), resultFor(priorityFixture.visible));
+    for (const [index, source] of priorityFixture.cells.entries()) {
+      await waitForText(translationAt("priority-cell-" + index), resultFor(source));
+    }
+    await stopPageTranslation();
+    assert.deepEqual(calls.slice(beforePriority).map(({ source }) => source).sort(), [...prioritySources].sort());
+  } finally {
+    clearTimeout(priorityTimeout);
+    releaseWave.resolve();
+    await context.unroute(endpoint, holdPriorityRequest);
+  }
+
+  // The outer cell result belongs beside its wrapper. Nested blocks keep their own outputs.
+  await saveLanguage("zh-CN");
+  await page.evaluate((markup) => {
+    window.getSelection()?.removeAllRanges();
+    document.activeElement?.blur();
+    document.body.innerHTML = markup;
+    window.scrollTo(0, 0);
+  }, "<main lang=\"en\"><table><thead><tr><th id=\"placement-list-cell\">Requirements<ul id=\"placement-list\"><li id=\"placement-list-item\">Install Node 20.</li></ul></th><td id=\"placement-box-cell\">Note<div id=\"placement-box\" class=\"box\"><p id=\"placement-box-paragraph\">Read the setup details.</p></div></td></tr></thead><tbody><tr><td colspan=\"2\" id=\"placement-shared-cell\"><div id=\"placement-shared-box\">Summary<p id=\"placement-shared-paragraph\">Read the appendix.</p></div><p id=\"placement-shared-next\">More instructions.</p></td></tr></tbody></table></main>");
+  const placementCases = [
+    ["placement-list-cell", "Requirements", "placement-list"],
+    ["placement-box-cell", "Note", "placement-box"],
+    ["placement-shared-cell", "Summary", "placement-shared-next"],
+  ];
+  const nestedPlacementSources = {
+    "placement-list-item": "Install Node 20.",
+    "placement-box-paragraph": "Read the setup details.",
+    "placement-shared-paragraph": "Read the appendix.",
+    "placement-shared-next": "More instructions.",
+  };
+  const beforePlacement = calls.length;
+  await toggle();
+  const placements = [];
+  for (const [id, source] of placementCases) {
+    const cellOutput = page.locator("#" + id + " " + translated).filter({ hasText: resultFor(source) });
+    await waitForText(cellOutput, resultFor(source));
+    placements.push(await cellOutput.evaluate((output) => [output.parentElement?.id, output.nextElementSibling?.id]));
+  }
+  assert.deepEqual(placements, placementCases.map(([id, , anchor]) => [id, anchor]),
+    "Cell-owned translations should be siblings of their nested wrappers");
+  assert.deepEqual(await page.locator("#placement-list").evaluate((list) =>
+    Array.from(list.children, (child) => child.localName)), ["li"]);
+  for (const [id, source] of Object.entries(nestedPlacementSources)) {
+    await waitForText(translationAt(id), resultFor(source));
+  }
+  await stopPageTranslation();
+  assert.deepEqual(calls.slice(beforePlacement).map(({ source }) => source).sort(),
+    [...placementCases.map(([, source]) => source), ...Object.values(nestedPlacementSources)].sort());
+
   console.log("Chromium extension integration passed");
 } finally {
   capacityRequests.resolve();

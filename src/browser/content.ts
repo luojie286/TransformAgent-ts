@@ -5,13 +5,20 @@
   if (scope.transformAgentPageInstalled) return;
   scope.transformAgentPageInstalled = true;
 
-  const BLOCKS = "p,h1,h2,h3,h4,h5,h6,li,blockquote,figcaption,[role='paragraph']";
+  const TEXT_BLOCKS = "p,h1,h2,h3,h4,h5,h6,li,blockquote,figcaption,[role='paragraph']";
+  const TABLE_BLOCKS = "caption,th,td";
+  const BLOCKS = `${TEXT_BLOCKS},${TABLE_BLOCKS}`;
   const MAIN_LANDMARK = "main,[role='main']";
   const MAIN = `${MAIN_LANDMARK},article`;
   const EXCLUDED = [
     "nav", "aside", "footer", "[role='navigation']", "[role='menu']", "[role='dialog']",
     "form", "button", "input", "textarea", "select", "pre", "script", "style", "template",
     "[contenteditable]:not([contenteditable='false'])", "[translate='no']", "[hidden]", "[aria-hidden='true']",
+    // GitHub renders its repository navigation as a native table too.
+    ...(location.hostname === "github.com" ? [
+      "#folders-and-files[data-testid='screen-reader-heading']",
+      "table[aria-labelledby~='folders-and-files']:not(.markdown-body *)",
+    ] : []),
   ].join(",");
   const EXCLUDED_BLOCKS = `${EXCLUDED},a`;
   const MAX_CONCURRENT = 2;
@@ -38,21 +45,36 @@
     before: Element | null;
   }
 
+  function tableOutputAnchor(element: HTMLElement, before: Element | null, lastSourceNode: Node | null): Element | null {
+    if (!before) return null;
+    // Keep the cell-owned result at cell level. A wrapper containing the
+    // last source text stays in front of its translation.
+    while (before.parentElement && before.parentElement !== element) {
+      before = before.parentElement;
+    }
+    return lastSourceNode && before.contains(lastSourceNode) ? before.nextElementSibling : before;
+  }
+
   function readSource(element: HTMLElement): ParagraphSource | null {
     const header = element.closest("header");
     if (!element.matches(BLOCKS) || element.closest(EXCLUDED_BLOCKS) ||
         (header && !header.closest(MAIN))) return null;
 
     const isListItem = element.localName === "li";
-    if (!isListItem && element.querySelector(BLOCKS)) return null;
+    const isTableBlock = element.matches(TABLE_BLOCKS);
+    if (!isListItem && !isTableBlock && element.querySelector(TEXT_BLOCKS)) return null;
 
     let before: Element | null = null;
+    let lastSourceNode: Node | null = null;
     let hasNestedBlock = false;
     const walker = document.createTreeWalker(element, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
       acceptNode(node) {
         if (node instanceof Element) {
-          // A sublist owns its items even when a layout container wraps it.
-          if (isListItem && node.matches("ul,ol")) {
+          // Sublists and nested tables own their contents. Within a cell,
+          // existing paragraph blocks also keep their own translations.
+          const separateBlock = node.localName === "table" ||
+            (isListItem && node.matches("ul,ol")) || (isTableBlock && node.matches(BLOCKS));
+          if (separateBlock) {
             before ??= node;
             return NodeFilter.FILTER_REJECT;
           }
@@ -72,24 +94,28 @@
     while (walker.nextNode() && !hasNestedBlock) {
       const node = walker.currentNode;
       const part = node.nodeType === Node.TEXT_NODE ? node.nodeValue ?? "" : " ";
-      // Separate text on either side of a sublist and keep the first sublist
-      // following the last source text as the translation's insertion point.
-      if (before && part.trim()) {
-        parts.push(" ");
-        before = null;
+      // Separate text on either side of a skipped block. The first block
+      // after the last source text is the translation's insertion point.
+      if ((before || isTableBlock) && part.trim()) {
+        lastSourceNode = node;
+        if (before) {
+          parts.push(" ");
+          before = null;
+        }
       }
       parts.push(part);
     }
     if (hasNestedBlock) return null;
     return {
       text: parts.join("").replace(/\s+/g, " ").trim(),
-      before,
+      before: isTableBlock ? tableOutputAnchor(element, before, lastSourceNode) : before,
     };
   }
 
   function placeOutput(element: HTMLElement, output: HTMLSpanElement, before: Element | null): void {
+    if (before === output) return; // The result already follows its source wrapper.
     const parent = before?.parentElement ?? element;
-    if (output.parentNode !== parent || (element.localName === "li" && output.nextSibling !== before)) {
+    if (output.parentNode !== parent || output.nextSibling !== before) {
       parent.insertBefore(output, before);
     }
   }
@@ -315,39 +341,60 @@
     }
 
     private translateNearby(): void {
+      const prefetch: Array<[HTMLElement, Paragraph]> = [];
       for (const [element, paragraph] of this.paragraphs) {
-        if (!paragraph.nearby || paragraph.pending !== null || paragraph.output || paragraph.skipped) continue;
-        const cacheKey = cache.key(this.targetLanguage, paragraph.source, paragraph.sourceLanguage);
-        const cached = cache.get(cacheKey);
-        // There are at most two active requests, so no second index is needed.
-        const existing = Array.from(this.requests.values()).find((request) => request.cacheKey === cacheKey);
-        if (cached === undefined && !existing && this.requests.size >= MAX_CONCURRENT) continue;
-        if (!this.inScope(element) || !element.getClientRects().length || getComputedStyle(element).visibility !== "visible") continue;
-        const source = readSource(element);
-        if (source?.text !== paragraph.source || languageOf(element) !== paragraph.sourceLanguage) {
-          this.scheduleScan(element);
-          continue;
+        if (this.translateParagraph(element, paragraph, false) === "prefetch") {
+          prefetch.push([element, paragraph]);
         }
+      }
+      for (const [element, paragraph] of prefetch) {
+        this.translateParagraph(element, paragraph, true);
+      }
+    }
 
-        if (cached !== undefined) {
-          this.showResult(element, paragraph, { translation: cached }, source.before);
-          continue;
+    private translateParagraph(
+      element: HTMLElement,
+      paragraph: Paragraph,
+      allowPrefetch: boolean,
+    ): "prefetch" | void {
+      if (!paragraph.nearby || paragraph.pending !== null || paragraph.output || paragraph.skipped) return;
+      const cacheKey = cache.key(this.targetLanguage, paragraph.source, paragraph.sourceLanguage);
+      const cached = cache.get(cacheKey);
+      // There are at most two active requests, so no second index is needed.
+      const existing = Array.from(this.requests.values()).find((request) => request.cacheKey === cacheKey);
+      if (cached === undefined && !existing) {
+        if (this.requests.size >= MAX_CONCURRENT) return;
+        // Only new requests compete with the text the reader can see.
+        if (!allowPrefetch) {
+          const { top, bottom, left, right } = element.getBoundingClientRect();
+          if (bottom <= 0 || top >= window.innerHeight || right <= 0 || left >= window.innerWidth) return "prefetch";
         }
-        if (existing) {
-          existing.elements.add(element);
-          paragraph.pending = existing.id;
-          continue;
-        }
+      }
+      if (!this.inScope(element) || !element.getClientRects().length || getComputedStyle(element).visibility !== "visible") return;
+      const source = readSource(element);
+      if (source?.text !== paragraph.source || languageOf(element) !== paragraph.sourceLanguage) {
+        this.scheduleScan(element);
+        return;
+      }
 
-        const id = this.nextId++;
-        paragraph.pending = id;
-        this.requests.set(id, { id, cacheKey, elements: new Set([element]) });
-        if (!this.send({
-          type: "translate", id, text: paragraph.source,
-          targetLanguage: this.targetLanguage, sourceLanguage: paragraph.sourceLanguage,
-        })) {
-          this.receive({ id, error: "无法连接扩展服务。" }, false);
-        }
+      if (cached !== undefined) {
+        this.showResult(element, paragraph, { translation: cached }, source.before);
+        return;
+      }
+      if (existing) {
+        existing.elements.add(element);
+        paragraph.pending = existing.id;
+        return;
+      }
+
+      const id = this.nextId++;
+      paragraph.pending = id;
+      this.requests.set(id, { id, cacheKey, elements: new Set([element]) });
+      if (!this.send({
+        type: "translate", id, text: paragraph.source,
+        targetLanguage: this.targetLanguage, sourceLanguage: paragraph.sourceLanguage,
+      })) {
+        this.receive({ id, error: "无法连接扩展服务。" }, false);
       }
     }
 
@@ -381,6 +428,7 @@
         display: "block", marginBlockStart: "0.4em", paddingInlineStart: "0.6em",
         borderInlineStart: "2px solid currentColor", fontSize: "0.94em", whiteSpace: "pre-wrap",
       });
+      if (element.closest(TABLE_BLOCKS)) output.style.overflowWrap = "anywhere";
       if ("translation" in result) {
         // The response is model output. Inserting it as text preserves markup
         // in the original and keeps generated HTML inert.
