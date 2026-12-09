@@ -1059,6 +1059,44 @@ try {
     await context.unroute(endpoint, holdPriorityRequest);
   }
 
+  // The outer cell result belongs beside its wrapper. Nested blocks keep their own outputs.
+  await saveLanguage("zh-CN");
+  await page.evaluate((markup) => {
+    window.getSelection()?.removeAllRanges();
+    document.activeElement?.blur();
+    document.body.innerHTML = markup;
+    window.scrollTo(0, 0);
+  }, "<main lang=\"en\"><table><thead><tr><th id=\"placement-list-cell\">Requirements<ul id=\"placement-list\"><li id=\"placement-list-item\">Install Node 20.</li></ul></th><td id=\"placement-box-cell\">Note<div id=\"placement-box\" class=\"box\"><p id=\"placement-box-paragraph\">Read the setup details.</p></div></td></tr></thead><tbody><tr><td colspan=\"2\" id=\"placement-shared-cell\"><div id=\"placement-shared-box\">Summary<p id=\"placement-shared-paragraph\">Read the appendix.</p></div><p id=\"placement-shared-next\">More instructions.</p></td></tr></tbody></table></main>");
+  const placementCases = [
+    ["placement-list-cell", "Requirements", "placement-list"],
+    ["placement-box-cell", "Note", "placement-box"],
+    ["placement-shared-cell", "Summary", "placement-shared-next"],
+  ];
+  const nestedPlacementSources = {
+    "placement-list-item": "Install Node 20.",
+    "placement-box-paragraph": "Read the setup details.",
+    "placement-shared-paragraph": "Read the appendix.",
+    "placement-shared-next": "More instructions.",
+  };
+  const beforePlacement = calls.length;
+  await toggle();
+  const placements = [];
+  for (const [id, source] of placementCases) {
+    const cellOutput = page.locator("#" + id + " " + translated).filter({ hasText: resultFor(source) });
+    await waitForText(cellOutput, resultFor(source));
+    placements.push(await cellOutput.evaluate((output) => [output.parentElement?.id, output.nextElementSibling?.id]));
+  }
+  assert.deepEqual(placements, placementCases.map(([id, , anchor]) => [id, anchor]),
+    "Cell-owned translations should be siblings of their nested wrappers");
+  assert.deepEqual(await page.locator("#placement-list").evaluate((list) =>
+    Array.from(list.children, (child) => child.localName)), ["li"]);
+  for (const [id, source] of Object.entries(nestedPlacementSources)) {
+    await waitForText(translationAt(id), resultFor(source));
+  }
+  await stopPageTranslation();
+  assert.deepEqual(calls.slice(beforePlacement).map(({ source }) => source).sort(),
+    [...placementCases.map(([, source]) => source), ...Object.values(nestedPlacementSources)].sort());
+
   console.log("Chromium extension integration passed");
 } finally {
   capacityRequests.resolve();

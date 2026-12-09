@@ -45,6 +45,16 @@
     before: Element | null;
   }
 
+  function tableOutputAnchor(element: HTMLElement, before: Element | null, lastSourceNode: Node | null): Element | null {
+    if (!before) return null;
+    // Keep the cell-owned result at cell level. A wrapper containing the
+    // last source text stays in front of its translation.
+    while (before.parentElement && before.parentElement !== element) {
+      before = before.parentElement;
+    }
+    return lastSourceNode && before.contains(lastSourceNode) ? before.nextElementSibling : before;
+  }
+
   function readSource(element: HTMLElement): ParagraphSource | null {
     const header = element.closest("header");
     if (!element.matches(BLOCKS) || element.closest(EXCLUDED_BLOCKS) ||
@@ -55,6 +65,7 @@
     if (!isListItem && !isTableBlock && element.querySelector(TEXT_BLOCKS)) return null;
 
     let before: Element | null = null;
+    let lastSourceNode: Node | null = null;
     let hasNestedBlock = false;
     const walker = document.createTreeWalker(element, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
       acceptNode(node) {
@@ -85,20 +96,24 @@
       const part = node.nodeType === Node.TEXT_NODE ? node.nodeValue ?? "" : " ";
       // Separate text on either side of a skipped block. The first block
       // after the last source text is the translation's insertion point.
-      if (before && part.trim()) {
-        parts.push(" ");
-        before = null;
+      if ((before || isTableBlock) && part.trim()) {
+        lastSourceNode = node;
+        if (before) {
+          parts.push(" ");
+          before = null;
+        }
       }
       parts.push(part);
     }
     if (hasNestedBlock) return null;
     return {
       text: parts.join("").replace(/\s+/g, " ").trim(),
-      before,
+      before: isTableBlock ? tableOutputAnchor(element, before, lastSourceNode) : before,
     };
   }
 
   function placeOutput(element: HTMLElement, output: HTMLSpanElement, before: Element | null): void {
+    if (before === output) return; // The result already follows its source wrapper.
     const parent = before?.parentElement ?? element;
     if (output.parentNode !== parent || output.nextSibling !== before) {
       parent.insertBefore(output, before);
