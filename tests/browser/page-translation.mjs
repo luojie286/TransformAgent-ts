@@ -880,6 +880,73 @@ try {
   assert.deepEqual(calls.slice(beforeBackForward).map(({ target, source }) => [target, source]),
     [["English", backForwardSource], ["English", afterHistorySource], ["English", backForwardSource]]);
 
+  // GitHub-style Markdown tables keep their native cells and original markup.
+  await saveLanguage("zh-CN");
+  await page.evaluate(() => {
+    window.getSelection()?.removeAllRanges();
+    document.activeElement?.blur();
+    document.body.innerHTML = [
+      '<main lang="en"><article id="issue-table-fixture" class="markdown-body">',
+      '<h2 id="issue-table-title">Installation resources</h2>',
+      '<table id="issue-readme-table"><caption id="issue-table-caption">Deployment matrix</caption>',
+      '<thead><tr><th id="issue-table-header" scope="col">Feature</th><th scope="col">#</th></tr></thead>',
+      '<tbody><tr><td id="issue-table-cell" style="text-align:right">',
+      '<a href="/guide"><strong>Read the install guide</strong></a> before <em>setup</em>.',
+      '<span hidden>Hidden note</span></td><td id="issue-table-number" rowspan="2">42</td></tr>',
+      '<tr><th id="issue-table-row-header" scope="row">Additional guides</th></tr>',
+      '<tr><td id="issue-rich-cell" colspan="2">Package notes',
+      '<p id="issue-cell-paragraph">Works offline after setup.</p></td></tr></tbody></table>',
+      '<ul><li>Supported configurations<div id="issue-list-table-wrap"><table><tbody>',
+      '<tr><td id="issue-list-cell">Choose local installation.</td></tr>',
+      '</tbody></table></div></li></ul></article></main>',
+    ].join("");
+    window.scrollTo(0, 0);
+  });
+  const tableArticle = page.locator("#issue-table-fixture");
+  const originalTableMarkup = await tableArticle.innerHTML();
+  const beforeTable = calls.length;
+  await toggle();
+  await waitForText(translationAt("issue-table-title"), resultFor("Installation resources"));
+  await translationAt("issue-table-header").waitFor({ timeout: 12_000 });
+  const tableSources = {
+    "issue-table-caption": "Deployment matrix",
+    "issue-table-header": "Feature",
+    "issue-table-cell": "Read the install guide before setup.",
+    "issue-table-row-header": "Additional guides",
+    "issue-rich-cell": "Package notes",
+    "issue-cell-paragraph": "Works offline after setup.",
+    "issue-list-cell": "Choose local installation.",
+  };
+  for (const [id, source] of Object.entries(tableSources)) {
+    await waitForText(translationAt(id), resultFor(source));
+  }
+  const listOutput = page.locator("#issue-list-table-wrap > " + translated);
+  await waitForText(listOutput, resultFor("Supported configurations"));
+  assert.equal(await listOutput.evaluate((output) => output.nextElementSibling?.localName), "table");
+  assert.equal(await translationAt("issue-table-number").count(), 0);
+  assert.equal(await translationAt("issue-table-cell").locator("b").count(), 0);
+  const preservedTableMarkup = await tableArticle.evaluate((article, selector) => {
+    const copy = article.cloneNode(true);
+    for (const output of copy.querySelectorAll(selector)) output.remove();
+    return copy.innerHTML;
+  }, translated);
+  assert.equal(preservedTableMarkup, originalTableMarkup);
+
+  const newCellText = "Keep the existing configuration.";
+  await page.locator("#issue-readme-table > tbody").evaluate((body, text) => {
+    const cell = body.insertRow().insertCell();
+    cell.id = "issue-added-cell";
+    cell.colSpan = 2;
+    cell.textContent = text;
+  }, newCellText);
+  await waitForText(translationAt("issue-added-cell"), resultFor(newCellText));
+  await stopPageTranslation();
+  assert.equal(await tableArticle.locator(translated).count(), 0);
+  const tableRequests = calls.slice(beforeTable);
+  assert.ok(tableRequests.every(({ target }) => target === "Simplified Chinese"));
+  assert.deepEqual(tableRequests.map(({ source }) => source).sort(),
+    ["Installation resources", ...Object.values(tableSources), "Supported configurations", newCellText].sort());
+
   console.log("Chromium extension integration passed");
 } finally {
   capacityRequests.resolve();

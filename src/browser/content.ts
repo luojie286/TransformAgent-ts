@@ -5,7 +5,9 @@
   if (scope.transformAgentPageInstalled) return;
   scope.transformAgentPageInstalled = true;
 
-  const BLOCKS = "p,h1,h2,h3,h4,h5,h6,li,blockquote,figcaption,[role='paragraph']";
+  const TEXT_BLOCKS = "p,h1,h2,h3,h4,h5,h6,li,blockquote,figcaption,[role='paragraph']";
+  const TABLE_BLOCKS = "caption,th,td";
+  const BLOCKS = `${TEXT_BLOCKS},${TABLE_BLOCKS}`;
   const MAIN_LANDMARK = "main,[role='main']";
   const MAIN = `${MAIN_LANDMARK},article`;
   const EXCLUDED = [
@@ -44,15 +46,19 @@
         (header && !header.closest(MAIN))) return null;
 
     const isListItem = element.localName === "li";
-    if (!isListItem && element.querySelector(BLOCKS)) return null;
+    const isTableBlock = element.matches(TABLE_BLOCKS);
+    if (!isListItem && !isTableBlock && element.querySelector(TEXT_BLOCKS)) return null;
 
     let before: Element | null = null;
     let hasNestedBlock = false;
     const walker = document.createTreeWalker(element, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
       acceptNode(node) {
         if (node instanceof Element) {
-          // A sublist owns its items even when a layout container wraps it.
-          if (isListItem && node.matches("ul,ol")) {
+          // Sublists and nested tables own their contents. Within a cell,
+          // existing paragraph blocks also keep their own translations.
+          const separateBlock = node.localName === "table" ||
+            (isListItem && node.matches("ul,ol")) || (isTableBlock && node.matches(BLOCKS));
+          if (separateBlock) {
             before ??= node;
             return NodeFilter.FILTER_REJECT;
           }
@@ -72,8 +78,8 @@
     while (walker.nextNode() && !hasNestedBlock) {
       const node = walker.currentNode;
       const part = node.nodeType === Node.TEXT_NODE ? node.nodeValue ?? "" : " ";
-      // Separate text on either side of a sublist and keep the first sublist
-      // following the last source text as the translation's insertion point.
+      // Separate text on either side of a skipped block. The first block
+      // after the last source text is the translation's insertion point.
       if (before && part.trim()) {
         parts.push(" ");
         before = null;
@@ -89,7 +95,7 @@
 
   function placeOutput(element: HTMLElement, output: HTMLSpanElement, before: Element | null): void {
     const parent = before?.parentElement ?? element;
-    if (output.parentNode !== parent || (element.localName === "li" && output.nextSibling !== before)) {
+    if (output.parentNode !== parent || output.nextSibling !== before) {
       parent.insertBefore(output, before);
     }
   }
@@ -381,6 +387,7 @@
         display: "block", marginBlockStart: "0.4em", paddingInlineStart: "0.6em",
         borderInlineStart: "2px solid currentColor", fontSize: "0.94em", whiteSpace: "pre-wrap",
       });
+      if (element.closest(TABLE_BLOCKS)) output.style.overflowWrap = "anywhere";
       if ("translation" in result) {
         // The response is model output. Inserting it as text preserves markup
         // in the original and keeps generated HTML inert.
