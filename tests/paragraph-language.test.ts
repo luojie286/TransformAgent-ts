@@ -11,7 +11,7 @@ it.each([
   ["tagged Traditional Chinese", "這是一段繁體中文的段落內容", "zh-Hant", "zh-TW", "skip"],
   ["untagged Han with Simplified target", "这是一段汉字正文", "", "zh-CN", "skip"],
   ["untagged Han with Traditional target", "这是一段汉字正文", "", "zh-TW", "translate"],
-  ["English with a regional tag", "This is an English paragraph.", "en-US", "en", "skip"],
+  ["English with a regional tag", "This is an English paragraph.", "en-US", "en", "verify-english-tag"],
   ["untagged Latin text with English target", "This is an English paragraph.", "", "en", "detect-english"],
   ["tagged Spanish with English target", "Este es un párrafo en español.", "es", "en", "translate"],
 ] as const)("decides whether to translate %s", (_scenario, source, sourceLanguage, target, expected) => {
