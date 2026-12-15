@@ -12,13 +12,14 @@ function settingsError(error: unknown): string {
   return error instanceof StorageProtectionError ? error.message : "无法读取翻译设置。";
 }
 
-async function isEnglish(text: string): Promise<boolean> {
+async function isEnglish(text: string, assumeEnglish: boolean): Promise<boolean> {
   try {
     const result = await chrome.i18n.detectLanguage(text);
     const primary = result.languages[0];
-    return result.isReliable && primary?.language === "en" && primary.percentage >= 80;
+    if (!result.isReliable || !primary || primary.language === "und" || primary.percentage < 80) return assumeEnglish;
+    return primary.language === "en";
   } catch {
-    return false;
+    return assumeEnglish;
   }
 }
 
@@ -168,7 +169,8 @@ chrome.runtime.onConnect.addListener((port) => {
     // a translation even when the source already matches the target.
     if (typeof job.sourceLanguage === "string") {
       const decision = decideParagraphTranslation(job.text, job.sourceLanguage, job.targetLanguage);
-      const skipped = decision === "skip" || (decision === "detect-english" && await isEnglish(job.text));
+      const checkEnglish = decision === "detect-english" || decision === "verify-english-tag";
+      const skipped = decision === "skip" || (checkEnglish && await isEnglish(job.text, decision === "verify-english-tag"));
       if (pending.get(job.id) !== active) return;
       if (skipped) {
         finish({ id: job.id, skipped: true });

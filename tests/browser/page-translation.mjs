@@ -621,6 +621,24 @@ try {
   await stopPageTranslation();
   assert.deepEqual(calls.slice(beforeUntagged).map(({ source }) => source), [spanish]);
 
+  // The same Spanish text must translate when it inherits an English page tag.
+  await saveLanguage("en");
+  await replaceParagraphs([
+    { id: "inherited-en", text: english },
+    { id: "inherited-es", text: spanish },
+    { id: "inherited-short", text: "OK" },
+  ]);
+  await page.evaluate(() => { document.querySelector("main").lang = "en"; });
+  const beforeInherited = calls.length;
+  await toggle();
+  await translationAt("inherited-es").waitFor({ timeout: 12_000 });
+  await waitForText(translationAt("inherited-es"), resultFor(spanish));
+  assert.equal(await translationAt("inherited-en").count(), 0);
+  assert.equal(await translationAt("inherited-short").count(), 0);
+  await stopPageTranslation();
+  assert.deepEqual(calls.slice(beforeInherited).map(({ target, source }) => [target, source]),
+    [["English", spanish]]);
+
   for (const [target, source, already] of [
     ["ja", "An English paragraph mentions あ and 字 as examples in this sentence.", "React コンポーネントの useState hook の使い方"],
     ["ko", "The character 한 appears once in this otherwise English sentence.", "React 컴포넌트에서 useState hook 사용법"],

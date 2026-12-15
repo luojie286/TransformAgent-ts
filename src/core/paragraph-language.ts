@@ -1,6 +1,6 @@
 import type { TranslationTarget } from "./translation-targets.js";
 
-type ParagraphDecision = "skip" | "translate" | "detect-english";
+type ParagraphDecision = "skip" | "translate" | "detect-english" | "verify-english-tag";
 
 const LATIN = /\p{Script=Latin}/u;
 const KANA = /[\p{Script=Hiragana}\p{Script=Katakana}]/u;
@@ -53,7 +53,8 @@ export function decideParagraphTranslation(
       return korean ? "skip" : "translate";
     case "en":
       if (!majority(latin)) return "translate";
-      if (language === "en") return "skip";
+      // A page-wide English tag can also cover foreign text.
+      if (language === "en") return "verify-english-tag";
       return !language || language === "und" ? "detect-english" : "translate";
   }
 }
